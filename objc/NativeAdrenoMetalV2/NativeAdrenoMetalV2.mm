@@ -12429,6 +12429,7 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _depthClipClamp;
     BOOL _depthBiasDirty;
     BOOL _passOpenGLModeEnabled;
+    BOOL _passYInvert;
     BOOL _viewportTransformEnabled;
     BOOL _pipelineStateDirty;
     BOOL _depthStencilDirty;
@@ -15145,11 +15146,12 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     }
 }
 - (BOOL)canGenerateMipmapLevels {
-    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
-    return (mips > 1 && (_layout == NM_LAYOUT_LINEAR || _layout == NM_LAYOUT_TILED_6_3) && _hasMipLayout &&
-            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
-            nm_v2_is_bc_format(_nmPixelFormat) == 0u &&
-            (!_desc || _desc.sampleCount <= 1));
+    // AppleMetalGLRenderer's GLDTextureRec::canGenerateMipmapsWithCPU() treats
+    // canGenerateMipmapLevels == YES as support for the private CPU mipmap SPI
+    // -[MTLTexture generateMipmapLevel:slice:], which NMV2Texture does not implement.
+    // Returning NO routes gldGenerateTexMipmaps to the GPU BlitCommandEncoder
+    // generateMipmapsForTexture: path instead of crashing in generateMipmapsWithCPU.
+    return NO;
 }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
@@ -29428,9 +29430,28 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         } else {
             enc->_passOpenGLModeEnabled = NO;
         }
+        enc->_passYInvert = NO;
+        if (desc) {
+            static SEL sYInvSel = sel_registerName("yInvert");
+            for (NSUInteger ci = 0; ci < 8; ++ci) {
+                MTLRenderPassColorAttachmentDescriptor *ca = desc.colorAttachments[ci];
+                if (ca && ca.texture && [ca respondsToSelector:sYInvSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(ca, sYInvSel)) {
+                    enc->_passYInvert = YES;
+                    break;
+                }
+            }
+            if (!enc->_passYInvert) {
+                MTLRenderPassDepthAttachmentDescriptor *da = desc.depthAttachment;
+                if (da && da.texture && [da respondsToSelector:sYInvSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(da, sYInvSel)) {
+                    enc->_passYInvert = YES;
+                }
+            }
+        }
     }
-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
-    if (enc->_passOpenGLModeEnabled) {
+    // When pass-level openGLModeEnabled or yInvert is set, force emitting viewport/scissor and cull/winding state.
+    if (enc->_passOpenGLModeEnabled || enc->_passYInvert) {
         enc->_viewportScissorDirty = YES;
         enc->_depthBiasDirty = YES;
     } else {
@@ -35017,10 +35038,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     for (uint32_t i = 0; i < count; ++i) {
         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
         const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+        float vpOriginY = (float)vp.originY;
+        float vpHeight = (float)vp.height;
+        if (_passYInvert && _renderHeight > 0u) {
+            vpOriginY = (float)_renderHeight - vpOriginY;
+            vpHeight = -vpHeight;
+        }
         entries[i].origin_x = (float)vp.originX;
-        entries[i].origin_y = (float)vp.originY;
+        entries[i].origin_y = vpOriginY;
         entries[i].width = (float)vp.width;
-        entries[i].height = (float)vp.height;
+        entries[i].height = vpHeight;
         entries[i].znear = (float)vp.znear;
         entries[i].zfar = (float)vp.zfar;
         uint64_t sx = (uint64_t)sc.x;
@@ -35038,6 +35065,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const uint64_t maxH = (uint64_t)_renderHeight - sy;
                 if (sw > maxW) sw = maxW;
                 if (sh > maxH) sh = maxH;
+                if (_passYInvert && sh > 0u && sy + sh <= (uint64_t)_renderHeight) {
+                    sy = (uint64_t)_renderHeight - (sy + sh);
+                }
             }
         }
         entries[i].scissor_x = (uint32_t)sx;
@@ -35647,12 +35677,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             if (_pipeline->_binningSdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
             if (_pipeline->_binningVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
             bnd.cached_pso = _pipeline->_rustCachedPso;
+            const uint32_t effFrontCwPipe = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
             bnd.cached_cull_mode = _cullMode;
-            bnd.cached_front_facing_cw = _frontFacingCw;
+            bnd.cached_front_facing_cw = effFrontCwPipe;
         } else {
+            const uint32_t effFrontCwPipe = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
             pipeDesc = _pipeline->_descTemplate;
             pipeDesc.cull_mode = _cullMode;
-            pipeDesc.front_facing_cw = _frontFacingCw;
+            pipeDesc.front_facing_cw = effFrontCwPipe;
             const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
             const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
             bnd.pipe_desc = &pipeDesc;
@@ -35725,7 +35757,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
-            _passOpenGLModeEnabled || !_viewportTransformEnabled) {
+            _passOpenGLModeEnabled || _passYInvert || !_viewportTransformEnabled) {
             needDepthBias = YES;
         }
     }
@@ -35739,10 +35771,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         for (uint32_t i = 0; i < count; ++i) {
             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+            float vpOriginY = (float)vp.originY;
+            float vpHeight = (float)vp.height;
+            if (_passYInvert && _renderHeight > 0u) {
+                vpOriginY = (float)_renderHeight - vpOriginY;
+                vpHeight = -vpHeight;
+            }
             vpEntries[i].origin_x = (float)vp.originX;
-            vpEntries[i].origin_y = (float)vp.originY;
+            vpEntries[i].origin_y = vpOriginY;
             vpEntries[i].width = (float)vp.width;
-            vpEntries[i].height = (float)vp.height;
+            vpEntries[i].height = vpHeight;
             vpEntries[i].znear = (float)vp.znear;
             vpEntries[i].zfar = (float)vp.zfar;
             uint64_t sx = (uint64_t)sc.x;
@@ -35757,6 +35795,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     const uint64_t maxH = (uint64_t)_renderHeight - sy;
                     if (sw > maxW) sw = maxW;
                     if (sh > maxH) sh = maxH;
+                    if (_passYInvert && sh > 0u && sy + sh <= (uint64_t)_renderHeight) {
+                        sy = (uint64_t)_renderHeight - (sy + sh);
+                    }
                 }
             }
             vpEntries[i].scissor_x = (uint32_t)sx;
@@ -35780,10 +35821,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 
     if (needDepthBias) {
+        const uint32_t effFrontCw = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
         uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE |
                            NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE |
                            ((_cullMode & NM_DEPTH_BIAS_CULL_MASK) << NM_DEPTH_BIAS_CULL_SHIFT) |
-                           (_frontFacingCw ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
+                           (effFrontCw ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
         }
