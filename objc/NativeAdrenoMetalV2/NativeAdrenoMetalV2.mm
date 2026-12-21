@@ -1696,9 +1696,11 @@ static BOOL nm_check_publish_marker(void) {
         return YES;
     }
     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
-    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
-        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    // Walk up to the enclosing .bundle (handles both macOS .bundle/Contents/MacOS/exe and iOS .bundle/exe).
+    NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
+    while (bundleDir.length > 1 && ![bundleDir.lastPathComponent hasSuffix:@".bundle"]) {
+        bundleDir = [bundleDir stringByDeletingLastPathComponent];
+    }
     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
     NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
     if (access(marker.fileSystemRepresentation, F_OK) == 0) {
@@ -34786,12 +34788,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
-    [self memoryBarrierWithScope:(allColorAttachments ? MTLBarrierScopeRenderTargets : MTLBarrierScopeBuffers)
+    [self memoryBarrierWithScope:(allColorAttachments ? (MTLBarrierScope)(1UL << 2) : MTLBarrierScopeBuffers)
                      afterStages:after
                     beforeStages:before];
 }
 - (void)textureBarrier {
-    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+    [self memoryBarrierWithScope:(MTLBarrierScope)(1UL << 2)
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
 }
@@ -38291,7 +38293,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e memoryBarrierWithScope:(MTLBarrierScope)(1UL << 2)
+                      afterStages:MTLRenderStageFragment
+                     beforeStages:MTLRenderStageFragment];
+    }];
 }
 - (void)endEncoding {
     _ended = YES;
@@ -39018,11 +39024,19 @@ static inline Class nm_v2_device_superclass(void) {
         }
 #if !TARGET_OS_OSX
         // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
-        // extensions require Apple1..3.
+        // extensions require Apple1..3. Return NO for RenderBox.framework (SwiftUI / WidgetKit) so it
+        // does not take Apple-GPU-only Apple3 tile/blending paths that render widgets as white bands.
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2:
-        case MTLGPUFamilyApple3:
             return YES;
+        case MTLGPUFamilyApple3: {
+            Dl_info caller{};
+            if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
+                strstr(caller.dli_fname, "/RenderBox.framework/") != nullptr) {
+                return NO;
+            }
+            return YES;
+        }
 #else
         case MTLGPUFamilyApple3: {
             // In WindowServer, QuartzCore's `CA::OGL::new_metal_context` checks `supportsFamily:Apple3`
@@ -39305,7 +39319,7 @@ static inline Class nm_v2_device_superclass(void) {
         return nil;
     }
     const BOOL wantRo = ((options & (1UL << 24)) != 0);
-    const BOOL isManaged = ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged);
+    const BOOL isManaged = ((options & MTLResourceStorageModeMask) == (MTLResourceOptions)(1UL << 4));
     int32_t rootRc = NM_V2_OK;
     NMV2NoCopyImportRoot *root = [st _acquireNoCopyRootForDevice:(id<MTLDevice>)self
                                                         pageBase:pageBase

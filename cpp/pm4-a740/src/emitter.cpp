@@ -5745,6 +5745,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                    static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL)))) {
                                 fb_fetch_pre_vsc_demote = true;
                             }
+                            // fuxi r383/r385: compositor glass passes that resume a LINEAR scanout surface drawn
+                            // earlier in the same batch cost ~0.7-0.9 ms per GMEM load/store (5-7x/frame); draw in SYSMEM.
+                            if (!fb_fetch_pre_vsc_demote &&
+                                limits.chip_id == NM_ADRENO740_CHIP_ID && gmem_active_tiles > 1u && pass_draw_count <= 96u &&
+                                rp.color_count == 1u && !rp.has_depth_stencil &&
+                                (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                                rp.colors[0].va != 0ULL && rp.colors[0].layout == NM_LAYOUT_LINEAR &&
+                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
+                                rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
+                                bool resumes_target = false;
+                                for (uint32_t j = 0u; j < ci && !resumes_target; ++j) {
+                                    if (commands[j].opcode != NM_CMD_BEGIN_PASS ||
+                                        commands[j].payload_bytes < sizeof(NmRenderPassBeginPayload)) continue;
+                                    NmRenderPassBeginPayload prev{};
+                                    std::memcpy(&prev, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(prev));
+                                    resumes_target = prev.color_count >= 1u && prev.colors[0].va == rp.colors[0].va;
+                                }
+                                if (resumes_target) fb_fetch_pre_vsc_demote = true;
+                            }
                         }
                         // SB6_FS_TEX reload points: when the body binds framebuffer-fetch pipelines,
                         // split it right after each such bind and emit the load from IB1 between the
