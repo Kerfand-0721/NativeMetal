@@ -546,6 +546,18 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
     BOOL isDir = NO;
     const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
     if (!exists) {
+        // Skip createDirectoryAtPath when the nearest existing ancestor is not writable
+        // (avoids noisy Seatbelt file-write-create denials in containerized iOS apps).
+        NSString *parent = [dir stringByDeletingLastPathComponent];
+        while (parent.length > 1 && ![fm fileExistsAtPath:parent]) {
+            NSString *next = [parent stringByDeletingLastPathComponent];
+            if ([next isEqualToString:parent]) break;
+            parent = next;
+        }
+        const char *parentPath = parent.fileSystemRepresentation;
+        if (parentPath && parentPath[0] != '\0' && ::access(parentPath, W_OK | X_OK) != 0) {
+            return NO;
+        }
         // Pass attributes:nil so NSFileManager does not follow mkdir() with chmod(),
         // which Seatbelt profiles like Chromium gpu.sb deny (file-write-mode).
         NSError *mkErr = nil;
@@ -595,11 +607,26 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
                                                       length:strlen(darwinCacheBuf)];
     }
 
+    NSCharacterSet *badIdChars = [NSCharacterSet characterSetWithCharactersInString:@"/ \t\r\n\v\f"];
     NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
     if (bundleId.length > 0 &&
-        ([bundleId containsString:@"/"] || [bundleId isEqualToString:@"."] || [bundleId isEqualToString:@".."])) {
+        ([bundleId rangeOfCharacterFromSet:badIdChars].location != NSNotFound ||
+         [bundleId isEqualToString:@"."] || [bundleId isEqualToString:@".."])) {
         bundleId = nil;
     }
+#if !TARGET_OS_OSX
+    if (bundleId.length == 0) {
+        const char *prog = getprogname();
+        if (prog && prog[0] != '\0') {
+            NSString *progStr = [NSString stringWithUTF8String:prog];
+            if (progStr.length > 0 &&
+                [progStr rangeOfCharacterFromSet:badIdChars].location == NSNotFound &&
+                ![progStr isEqualToString:@"."] && ![progStr isEqualToString:@".."]) {
+                bundleId = [NSString stringWithFormat:@"com.apple.%@", progStr];
+            }
+        }
+    }
+#endif
 
     auto tryDir = ^BOOL(NSString *dir, const char *probePrefix, BOOL isMetalNaming) {
         if (!dir || dir.length == 0) return NO;
@@ -615,6 +642,55 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
         return NO;
     };
 
+#if !TARGET_OS_OSX
+    // On iOS, prefer bundle-scoped Metal shader cache (both com.apple.metal and com.apple.metalfe,
+    // matching iOS 27 Seatbelt grants for apps and daemons like cameracaptured) and process-private
+    // NSTemporaryDirectory() before top-level DARWIN_USER_CACHE_DIR or ~/Library/Caches.
+    if (darwinCache.length > 0 && metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+        if (bundleId.length > 0) {
+            NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
+                                      stringByAppendingPathComponent:@"com.apple.metal"]
+                                     stringByAppendingPathComponent:subName];
+            if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
+            NSString *bundleMetalFe = [[[darwinCache stringByAppendingPathComponent:bundleId]
+                                        stringByAppendingPathComponent:@"com.apple.metalfe"]
+                                       stringByAppendingPathComponent:subName];
+            if (tryDir(bundleMetalFe, metalSandboxPrefix, YES)) return bundleMetalFe;
+        }
+        NSString *rootMetal = [[darwinCache stringByAppendingPathComponent:@"com.apple.metal"]
+                               stringByAppendingPathComponent:subName];
+        if (tryDir(rootMetal, metalSandboxPrefix, YES)) return rootMetal;
+        NSString *rootMetalFe = [[darwinCache stringByAppendingPathComponent:@"com.apple.metalfe"]
+                                 stringByAppendingPathComponent:subName];
+        if (tryDir(rootMetalFe, metalSandboxPrefix, YES)) return rootMetalFe;
+    }
+    NSString *iosTmp = NSTemporaryDirectory();
+    if (iosTmp.length > 0) {
+        NSString *normTmp = [iosTmp stringByStandardizingPath];
+        const BOOL isSharedVarTmp =
+            [normTmp isEqualToString:@"/var/tmp"] ||
+            [normTmp isEqualToString:@"/private/var/tmp"];
+        NSString *tmpSubName = isSharedVarTmp
+            ? [NSString stringWithFormat:@"%@-%u", subName, (unsigned)geteuid()]
+            : subName;
+        NSString *dir = [iosTmp stringByAppendingPathComponent:tmpSubName];
+        if (tryDir(dir, nullptr, NO)) return dir;
+        if (allowTempItemsFallback) {
+            NSString *tiDir = [[iosTmp stringByAppendingPathComponent:@"TemporaryItems"]
+                               stringByAppendingPathComponent:tmpSubName];
+            if (tryDir(tiDir, nullptr, NO)) return tiDir;
+        }
+    }
+    if (darwinCache.length > 0 && ![darwinCache hasPrefix:@"/private/var/mobile/Library/Caches"] &&
+        ![darwinCache hasPrefix:@"/var/mobile/Library/Caches"]) {
+        NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
+        if (tryDir(topDir, nullptr, NO)) return topDir;
+    }
+    if (geteuid() == 0) {
+        NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)geteuid()];
+        if (tryDir(varTmp, nullptr, NO)) return varTmp;
+    }
+#else
     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
     if (darwinCache.length > 0) {
         NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
@@ -657,6 +733,7 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     }
     NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
     if (tryDir(varTmp, nullptr, NO)) return varTmp;
+#endif
 
     if (nm_v2_log_cache_enabled()) {
         fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> NONE (sandbox denied all candidates)\n",
@@ -697,7 +774,7 @@ static const char *nm_v2_air_cache_dir(void) {
                 NSError *mkErr = nil;
                 if (![fm createDirectoryAtPath:dir
                    withIntermediateDirectories:YES
-                                    attributes:@{NSFilePosixPermissions: @0700}
+                                    attributes:@{NSFilePosixPermissions: @0755}
                                          error:&mkErr]) {
                     return;
                 }
@@ -800,6 +877,7 @@ static const char *nm_v2_system_air_cache_dir(void) {
     if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
 #if !TARGET_OS_OSX
     if (cur == 2) return "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
+    if (cur == 3) return "/private/var/mobile/Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache";
 #endif
     if (cur == -1) return nullptr;
     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
@@ -813,6 +891,11 @@ static const char *nm_v2_system_air_cache_dir(void) {
         return kSysCachePath;
     }
 #if !TARGET_OS_OSX
+    static constexpr const char *kFuxiSysCachePath = "/private/var/mobile/Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache";
+    if (access(kFuxiSysCachePath, R_OK | X_OK) == 0) {
+        sState.store(3, std::memory_order_release);
+        return kFuxiSysCachePath;
+    }
     static constexpr const char *kIosSysCachePath = "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
     if (access(kIosSysCachePath, R_OK | X_OK) == 0) {
         sState.store(2, std::memory_order_release);
@@ -1200,9 +1283,6 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
         return NO;
     }
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
-}
-static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
-    return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
 }
 
 // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
@@ -2871,11 +2951,36 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
 
+extern "C" int backtrace(void **, int);
+
+static bool nm_v2_is_cameracaptured_portrait_prewarm(void) {
+    static int sIsCam = -1;
+    if (sIsCam < 0) {
+        const char *prog = getprogname();
+        sIsCam = (prog && strcmp(prog, "cameracaptured") == 0) ? 1 : 0;
+    }
+    if (!sIsCam) return false;
+    void *bt[20];
+    const int n = backtrace(bt, 20);
+    for (int i = 0; i < n; ++i) {
+        Dl_info info;
+        if (bt[i] && dladdr(bt[i], &info)) {
+            if (info.dli_fname && strstr(info.dli_fname, "PortraitFilters") != nullptr) {
+                return true;
+            }
+            if (info.dli_sname && strstr(info.dli_sname, "PrewarmThreadSafeSBPs") != nullptr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
 
-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
+    // 1. ca-triple-buffer (default on; override with ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+    if (!nm_v2_bootarg_set("ca-triple-buffer=0")) {
         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
         unsigned index = ~0u;
@@ -11358,6 +11463,52 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 static constexpr uint32_t kNMV2MaxTextureSlots = 128;
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 
+@interface NMV2VertexAttribute : MTLVertexAttribute {
+@public
+    NSString *_name;
+    NSUInteger _attributeIndex;
+    MTLDataType _attributeType;
+    BOOL _active;
+    BOOL _patchData;
+    BOOL _patchControlPointData;
+}
+@end
+@implementation NMV2VertexAttribute
+- (NSString *)name { return _name ?: @""; }
+- (NSUInteger)attributeIndex { return _attributeIndex; }
+- (MTLDataType)attributeType { return _attributeType; }
+- (BOOL)isActive { return _active; }
+- (BOOL)isPatchData { return _patchData; }
+- (BOOL)isPatchControlPointData { return _patchControlPointData; }
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<NMV2VertexAttribute: name=%@ index=%lu type=%lu active=%d>",
+            self.name, (unsigned long)_attributeIndex, (unsigned long)_attributeType, (int)_active];
+}
+@end
+
+@interface NMV2StageInputAttribute : MTLAttribute {
+@public
+    NSString *_name;
+    NSUInteger _attributeIndex;
+    MTLDataType _attributeType;
+    BOOL _active;
+    BOOL _patchData;
+    BOOL _patchControlPointData;
+}
+@end
+@implementation NMV2StageInputAttribute
+- (NSString *)name { return _name ?: @""; }
+- (NSUInteger)attributeIndex { return _attributeIndex; }
+- (MTLDataType)attributeType { return _attributeType; }
+- (BOOL)isActive { return _active; }
+- (BOOL)isPatchData { return _patchData; }
+- (BOOL)isPatchControlPointData { return _patchControlPointData; }
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<NMV2StageInputAttribute: name=%@ index=%lu type=%lu active=%d>",
+            self.name, (unsigned long)_attributeIndex, (unsigned long)_attributeType, (int)_active];
+}
+@end
+
 @class NMV2Library;
 
 @interface NMV2Function : NMV2Object <MTLFunction> {
@@ -11391,6 +11542,8 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
     NSArray<NMV2Argument *> *_airReflectionArguments;
     BOOL _hasAirReflectionArguments;
+    NSArray<MTLVertexAttribute *> *_cachedVertexAttributes;
+    NSArray<MTLAttribute *> *_cachedStageInputAttributes;
     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
     uint32_t _immConstOffsetVec4;
@@ -21444,8 +21597,213 @@ struct NMV2ReflectionObjectBuilder {
 - (MTLFunctionOptions)options { return _options; }
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
 - (NSInteger)patchControlPointCount { return 0; }
-- (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
-- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+static NSArray *nm_v2_parse_mtlb_vertex_attributes(NSData *metallib, NSString *funcName, BOOL asStageInput) {
+    if (!metallib || metallib.length < 88u) return nil;
+    const uint8_t *data = (const uint8_t *)metallib.bytes;
+    const size_t totalLen = (size_t)metallib.length;
+    auto rd16 = [](const uint8_t *p) -> uint16_t {
+        return (uint16_t)p[0] | ((uint16_t)p[1] << 8u);
+    };
+    auto rd32 = [](const uint8_t *p) -> uint32_t {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+    };
+    auto rd32be = [](const uint8_t *p) -> uint32_t {
+        return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) | ((uint32_t)p[2] << 8u) | (uint32_t)p[3];
+    };
+    auto rd64 = [&](const uint8_t *p) -> uint64_t {
+        return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4u) << 32u);
+    };
+    auto inside = [](size_t at, size_t n, size_t lim) -> bool {
+        return at <= lim && n <= lim - at;
+    };
+
+    size_t sliceOff = 0u;
+    size_t sliceLen = totalLen;
+    if (totalLen >= 8u && rd32be(data) == 0xcafebabeu) {
+        const uint32_t nfat = rd32be(data + 4u);
+        if (nfat > 64u || !inside(8u, (size_t)nfat * 20u, totalLen)) return nil;
+        bool foundSlice = false;
+        for (uint32_t i = 0u; i < nfat; ++i) {
+            const uint32_t off = rd32be(data + 8u + (size_t)i * 20u + 8u);
+            const uint32_t sz = rd32be(data + 8u + (size_t)i * 20u + 12u);
+            if (inside(off, sz, totalLen) && sz >= 88u && memcmp(data + off, "MTLB", 4u) == 0) {
+                sliceOff = off;
+                sliceLen = sz;
+                foundSlice = true;
+                break;
+            }
+        }
+        if (!foundSlice) return nil;
+    }
+    if (sliceLen < 88u || memcmp(data + sliceOff, "MTLB", 4u) != 0) return nil;
+    const uint8_t *s = data + sliceOff;
+
+    const uint64_t fnSecOff = rd64(s + 24u);
+    const uint64_t fnSecLen = rd64(s + 32u);
+    const uint64_t pubSecOff = rd64(s + 40u);
+    const uint64_t pubSecLen = rd64(s + 48u);
+    if (!inside((size_t)fnSecOff, 4u, sliceLen) ||
+        !inside((size_t)pubSecOff, (size_t)pubSecLen, sliceLen) ||
+        pubSecLen < 4u) {
+        return nil;
+    }
+
+    const uint32_t fnCount = rd32(s + fnSecOff);
+    const size_t listStart = (size_t)fnSecOff + 4u;
+    if (fnCount == 0u || fnCount > 131072u || !inside(listStart, (size_t)fnSecLen, sliceLen)) return nil;
+    const size_t listEnd = listStart + (size_t)fnSecLen;
+    const char *wantName = (funcName && funcName.length > 0u) ? funcName.UTF8String : nullptr;
+    const size_t wantLen = wantName ? strlen(wantName) : 0u;
+
+    uint64_t pubRelOff = 0ULL;
+    bool foundFn = false;
+    size_t cur = listStart;
+    for (uint32_t i = 0u; i < fnCount; ++i) {
+        if (!inside(cur, 4u, listEnd)) break;
+        const uint32_t recSz = rd32(s + cur);
+        if (recSz < 8u || !inside(cur, recSz, listEnd)) break;
+        const size_t recEnd = cur + recSz;
+        size_t p = cur + 4u;
+        bool nameMatch = (wantName == nullptr && fnCount == 1u);
+        uint64_t candPubOff = 0ULL;
+        bool hasOfft = false;
+        while (p + 4u <= recEnd) {
+            const uint8_t *tp = s + p;
+            p += 4u;
+            if (memcmp(tp, "ENDT", 4u) == 0) break;
+            if (!inside(p, 2u, recEnd)) break;
+            const uint16_t tlen = rd16(s + p);
+            p += 2u;
+            if (!inside(p, tlen, recEnd)) break;
+            const uint8_t *val = s + p;
+            p += tlen;
+            if (memcmp(tp, "NAME", 4u) == 0 && wantName != nullptr) {
+                size_t slen = tlen;
+                while (slen > 0u && val[slen - 1u] == 0u) --slen;
+                if (slen == wantLen && memcmp(val, wantName, wantLen) == 0) {
+                    nameMatch = true;
+                }
+            } else if (memcmp(tp, "OFFT", 4u) == 0 && tlen == 24u) {
+                candPubOff = rd64(val);
+                hasOfft = true;
+            }
+        }
+        if (nameMatch) {
+            pubRelOff = hasOfft ? candPubOff : 0ULL;
+            foundFn = true;
+            break;
+        }
+        cur = recEnd;
+    }
+    if (!foundFn && fnCount != 1u) return nil;
+    if (!inside((size_t)pubSecOff + (size_t)pubRelOff, 4u, (size_t)pubSecOff + (size_t)pubSecLen)) return nil;
+
+    const size_t pubRecStart = (size_t)pubSecOff + (size_t)pubRelOff;
+    const uint32_t pubRecSz = rd32(s + pubRecStart);
+    if (pubRecSz < 4u || !inside(pubRecStart, pubRecSz, (size_t)pubSecOff + (size_t)pubSecLen)) return nil;
+    const size_t pubRecEnd = pubRecStart + pubRecSz;
+
+    struct RawAttr {
+        NSString *name;
+        uint8_t index;
+        uint8_t flags;
+        MTLDataType type;
+    };
+    std::vector<RawAttr> attrs;
+    std::vector<MTLDataType> types;
+
+    size_t p = pubRecStart + 4u;
+    while (p + 4u <= pubRecEnd) {
+        const uint8_t *tp = s + p;
+        p += 4u;
+        if (memcmp(tp, "ENDT", 4u) == 0) break;
+        if (!inside(p, 2u, pubRecEnd)) break;
+        const uint16_t tlen = rd16(s + p);
+        p += 2u;
+        if (!inside(p, tlen, pubRecEnd)) break;
+        const uint8_t *val = s + p;
+        p += tlen;
+        if (memcmp(tp, "VATT", 4u) == 0 && tlen >= 2u) {
+            const uint16_t cnt = rd16(val);
+            size_t q = 2u;
+            for (uint16_t i = 0u; i < cnt && q < tlen; ++i) {
+                size_t z = q;
+                while (z < tlen && val[z] != 0u) ++z;
+                if (z + 2u >= tlen) break;
+                NSString *nm = [[NSString alloc] initWithBytes:(val + q) length:(z - q) encoding:NSUTF8StringEncoding] ?: @"";
+                const uint8_t idx = val[z + 1u];
+                const uint8_t flg = val[z + 2u];
+                attrs.push_back(RawAttr{nm, idx, flg, MTLDataTypeNone});
+                q = z + 3u;
+            }
+        } else if (memcmp(tp, "VATY", 4u) == 0 && tlen >= 2u) {
+            const uint16_t cnt = rd16(val);
+            if (tlen >= (size_t)2u + (size_t)cnt * 2u) {
+                for (uint16_t i = 0u; i < cnt; ++i) {
+                    types.push_back((MTLDataType)rd16(val + 2u + (size_t)i * 2u));
+                }
+            } else if (tlen >= (size_t)2u + (size_t)cnt) {
+                for (uint16_t i = 0u; i < cnt; ++i) {
+                    types.push_back((MTLDataType)val[2u + i]);
+                }
+            }
+        }
+    }
+    if (attrs.empty()) return nil;
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:attrs.size()];
+    for (size_t i = 0u; i < attrs.size(); ++i) {
+        const MTLDataType dt = (i < types.size()) ? types[i] : MTLDataTypeNone;
+        const BOOL active = (attrs[i].flags & 0x80u) != 0u;
+        const BOOL patchData = (attrs[i].flags & 0x01u) != 0u;
+        const BOOL patchCP = (attrs[i].flags & 0x02u) != 0u;
+        if (asStageInput) {
+            NMV2StageInputAttribute *a = [NMV2StageInputAttribute new];
+            a->_name = attrs[i].name;
+            a->_attributeIndex = (NSUInteger)attrs[i].index;
+            a->_attributeType = dt;
+            a->_active = active;
+            a->_patchData = patchData;
+            a->_patchControlPointData = patchCP;
+            [result addObject:a];
+        } else {
+            NMV2VertexAttribute *a = [NMV2VertexAttribute new];
+            a->_name = attrs[i].name;
+            a->_attributeIndex = (NSUInteger)attrs[i].index;
+            a->_attributeType = dt;
+            a->_active = active;
+            a->_patchData = patchData;
+            a->_patchControlPointData = patchCP;
+            [result addObject:a];
+        }
+    }
+    return [result copy];
+}
+
+- (NSArray<MTLAttribute *> *)stageInputAttributes {
+    NMV2_LOCK(self) {
+        if (_cachedStageInputAttributes) return _cachedStageInputAttributes;
+        NSArray<MTLAttribute *> *parsed = nm_v2_parse_mtlb_vertex_attributes(
+            _metallibData, _specializedName ?: _name, YES);
+        if (!parsed && _appleFunction && [_appleFunction respondsToSelector:@selector(stageInputAttributes)]) {
+            parsed = [_appleFunction stageInputAttributes];
+        }
+        _cachedStageInputAttributes = parsed ?: @[];
+        return _cachedStageInputAttributes;
+    }
+}
+- (NSArray<MTLVertexAttribute *> *)vertexAttributes {
+    if (_functionType != MTLFunctionTypeVertex) return @[];
+    NMV2_LOCK(self) {
+        if (_cachedVertexAttributes) return _cachedVertexAttributes;
+        NSArray<MTLVertexAttribute *> *parsed = nm_v2_parse_mtlb_vertex_attributes(
+            _metallibData, _specializedName ?: _name, NO);
+        if (!parsed && _appleFunction && [_appleFunction respondsToSelector:@selector(vertexAttributes)]) {
+            parsed = [_appleFunction vertexAttributes];
+        }
+        _cachedVertexAttributes = parsed ?: @[];
+        return _cachedVertexAttributes;
+    }
+}
 - (NSData *)_pluginReturnDataLocked {
     NMV2_LOCK(self) {
         return _pluginReturnData;
@@ -43457,6 +43815,10 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
 }
 
 - (id<MTLLibrary>)_newLibraryFromMetallibNSData:(NSData *)data error:(NSError **)error {
+    if (nm_v2_is_cameracaptured_portrait_prewarm()) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"skip PortraitFilters prewarm in cameracaptured");
+        return nil;
+    }
     if (!data || data.length < 4) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"empty or invalid metallib data");
         return nil;
