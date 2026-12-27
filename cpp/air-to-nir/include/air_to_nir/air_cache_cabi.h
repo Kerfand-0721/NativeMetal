@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: widen NmAirFuncConstInfo::name to 256 bytes for C++-namespaced Metal FCs */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(14) /* v14: decode metalfe-32023 inttoptr inline constexpr samplers & invalidate stale v13 caches */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

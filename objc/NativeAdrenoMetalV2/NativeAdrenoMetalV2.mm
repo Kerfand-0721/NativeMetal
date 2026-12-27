@@ -148,6 +148,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <list>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2686,6 +2687,35 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     });
     return sIsWs;
 }
+
+#if !TARGET_OS_OSX
+static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
+    static BOOL sDisabled = NO;
+    static BOOL sIsWebKitGpu = NO;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *dis = getenv("NM_V2_DISABLE_WEBKIT_APPLE7");
+        sDisabled = (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
+        const char *pn = getprogname();
+        sIsWebKitGpu = (pn && (strstr(pn, "WebKit.GPU") != nullptr ||
+                               strstr(pn, "WebKit.WebContent") != nullptr)) ? YES : NO;
+    });
+    if (sDisabled) return NO;
+    if (sIsWebKitGpu) return YES;
+    void *bt[8] = {};
+    const int n = backtrace(bt, 8);
+    for (int i = 1; i < n; ++i) {
+        if (!bt[i]) continue;
+        Dl_info caller{};
+        if (dladdr(bt[i], &caller) && caller.dli_fname &&
+            (strstr(caller.dli_fname, "libANGLE-shared.dylib") != nullptr ||
+             strstr(caller.dli_fname, "/WebGPU.framework/") != nullptr)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+#endif
 
 static inline BOOL nm_v2_is_replayd_proc(void) {
     static BOOL sIsReplayd = NO;
@@ -12956,6 +12986,52 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 static constexpr uint32_t kNMV2MaxTextureSlots = 128;
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 
+@interface NMV2VertexAttribute : MTLVertexAttribute {
+@public
+    NSString *_name;
+    NSUInteger _attributeIndex;
+    MTLDataType _attributeType;
+    BOOL _active;
+    BOOL _patchData;
+    BOOL _patchControlPointData;
+}
+@end
+@implementation NMV2VertexAttribute
+- (NSString *)name { return _name ?: @""; }
+- (NSUInteger)attributeIndex { return _attributeIndex; }
+- (MTLDataType)attributeType { return _attributeType; }
+- (BOOL)isActive { return _active; }
+- (BOOL)isPatchData { return _patchData; }
+- (BOOL)isPatchControlPointData { return _patchControlPointData; }
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<NMV2VertexAttribute: name=%@ index=%lu type=%lu active=%d>",
+            self.name, (unsigned long)_attributeIndex, (unsigned long)_attributeType, (int)_active];
+}
+@end
+
+@interface NMV2StageInputAttribute : MTLAttribute {
+@public
+    NSString *_name;
+    NSUInteger _attributeIndex;
+    MTLDataType _attributeType;
+    BOOL _active;
+    BOOL _patchData;
+    BOOL _patchControlPointData;
+}
+@end
+@implementation NMV2StageInputAttribute
+- (NSString *)name { return _name ?: @""; }
+- (NSUInteger)attributeIndex { return _attributeIndex; }
+- (MTLDataType)attributeType { return _attributeType; }
+- (BOOL)isActive { return _active; }
+- (BOOL)isPatchData { return _patchData; }
+- (BOOL)isPatchControlPointData { return _patchControlPointData; }
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<NMV2StageInputAttribute: name=%@ index=%lu type=%lu active=%d>",
+            self.name, (unsigned long)_attributeIndex, (unsigned long)_attributeType, (int)_active];
+}
+@end
+
 @class NMV2Library;
 
 @interface NMV2Function : NMV2Object <MTLFunction> {
@@ -12989,6 +13065,8 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
     NSArray<NMV2Argument *> *_airReflectionArguments;
     BOOL _hasAirReflectionArguments;
+    NSArray<MTLVertexAttribute *> *_cachedVertexAttributes;
+    NSArray<MTLAttribute *> *_cachedStageInputAttributes;
     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
     uint32_t _immConstOffsetVec4;
@@ -13092,6 +13170,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
     uint8_t _bitCodeHash[32];
+    uint8_t _compiledBinaryHash[32];
     uint8_t _fcHash[32];
     uint8_t _airCacheKey[32];
     BOOL _hasAirCacheKey;
@@ -13113,6 +13192,13 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 - (NSData *)_pluginReturnDataLocked;
 - (NSArray<NMV2Argument *> *)_airReflectionArguments;
 @end
+
+static inline const uint8_t *nm_v2_function_pso_hash(NMV2Function *fn) {
+#if NM_V2_HAS_AIR_COMPILER
+    if (fn->_hasAirCompiled) return fn->_compiledBinaryHash;
+#endif
+    return fn->_bitCodeHash;
+}
 
 @interface NMV2FunctionHandle : NMV2Object <MTLFunctionHandle> {
 @public
@@ -14756,6 +14842,7 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _depthClipClamp;
     BOOL _depthBiasDirty;
     BOOL _passOpenGLModeEnabled;
+    BOOL _passYInvert;
     BOOL _viewportTransformEnabled;
     BOOL _pipelineStateDirty;
     BOOL _depthStencilDirty;
@@ -18142,11 +18229,12 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
     }
 }
 - (BOOL)canGenerateMipmapLevels {
-    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
-    return (mips > 1 && (_layout == NM_LAYOUT_LINEAR || _layout == NM_LAYOUT_TILED_6_3) && _hasMipLayout &&
-            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
-            nm_v2_is_bc_format(_nmPixelFormat) == 0u &&
-            (!_desc || _desc.sampleCount <= 1));
+    // AppleMetalGLRenderer's GLDTextureRec::canGenerateMipmapsWithCPU() treats
+    // canGenerateMipmapLevels == YES as support for the private CPU mipmap SPI
+    // -[MTLTexture generateMipmapLevel:slice:], which NMV2Texture does not implement.
+    // Returning NO routes gldGenerateTexMipmaps to the GPU BlitCommandEncoder
+    // generateMipmapsForTexture: path instead of crashing in generateMipmapsWithCPU.
+    return NO;
 }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
@@ -23163,7 +23251,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
 #endif
 
         const NmAirReflection &r = compiled.reflection;
-        memcpy(fn->_bitCodeHash, r.binary_sha256, 32);
+        // Keep _bitCodeHash immutable after returning an MTLFunction: callers such as
+        // AppleMetalGLRenderer key CFMutableDictionary tables on -[MTLFunction bitCodeHash].
+        memcpy(fn->_compiledBinaryHash, r.binary_sha256, 32);
         fn->_constlenVec4s = r.constlen_vec4s;
         fn->_instrlenBlocks = r.instrlen_blocks ? r.instrlen_blocks : (uint32_t)((compiled.ir3_byte_count + 127u) / 128u);
         fn->_fullRegs = r.full_reg_footprint;
@@ -24176,8 +24266,213 @@ struct NMV2ReflectionObjectBuilder {
 - (MTLFunctionOptions)options { return _options; }
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
 - (NSInteger)patchControlPointCount { return 0; }
-- (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
-- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+static NSArray *nm_v2_parse_mtlb_vertex_attributes(NSData *metallib, NSString *funcName, BOOL asStageInput) {
+    if (!metallib || metallib.length < 88u) return nil;
+    const uint8_t *data = (const uint8_t *)metallib.bytes;
+    const size_t totalLen = (size_t)metallib.length;
+    auto rd16 = [](const uint8_t *p) -> uint16_t {
+        return (uint16_t)p[0] | ((uint16_t)p[1] << 8u);
+    };
+    auto rd32 = [](const uint8_t *p) -> uint32_t {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+    };
+    auto rd32be = [](const uint8_t *p) -> uint32_t {
+        return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) | ((uint32_t)p[2] << 8u) | (uint32_t)p[3];
+    };
+    auto rd64 = [&](const uint8_t *p) -> uint64_t {
+        return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4u) << 32u);
+    };
+    auto inside = [](size_t at, size_t n, size_t lim) -> bool {
+        return at <= lim && n <= lim - at;
+    };
+
+    size_t sliceOff = 0u;
+    size_t sliceLen = totalLen;
+    if (totalLen >= 8u && rd32be(data) == 0xcafebabeu) {
+        const uint32_t nfat = rd32be(data + 4u);
+        if (nfat > 64u || !inside(8u, (size_t)nfat * 20u, totalLen)) return nil;
+        bool foundSlice = false;
+        for (uint32_t i = 0u; i < nfat; ++i) {
+            const uint32_t off = rd32be(data + 8u + (size_t)i * 20u + 8u);
+            const uint32_t sz = rd32be(data + 8u + (size_t)i * 20u + 12u);
+            if (inside(off, sz, totalLen) && sz >= 88u && memcmp(data + off, "MTLB", 4u) == 0) {
+                sliceOff = off;
+                sliceLen = sz;
+                foundSlice = true;
+                break;
+            }
+        }
+        if (!foundSlice) return nil;
+    }
+    if (sliceLen < 88u || memcmp(data + sliceOff, "MTLB", 4u) != 0) return nil;
+    const uint8_t *s = data + sliceOff;
+
+    const uint64_t fnSecOff = rd64(s + 24u);
+    const uint64_t fnSecLen = rd64(s + 32u);
+    const uint64_t pubSecOff = rd64(s + 40u);
+    const uint64_t pubSecLen = rd64(s + 48u);
+    if (!inside((size_t)fnSecOff, 4u, sliceLen) ||
+        !inside((size_t)pubSecOff, (size_t)pubSecLen, sliceLen) ||
+        pubSecLen < 4u) {
+        return nil;
+    }
+
+    const uint32_t fnCount = rd32(s + fnSecOff);
+    const size_t listStart = (size_t)fnSecOff + 4u;
+    if (fnCount == 0u || fnCount > 131072u || !inside(listStart, (size_t)fnSecLen, sliceLen)) return nil;
+    const size_t listEnd = listStart + (size_t)fnSecLen;
+    const char *wantName = (funcName && funcName.length > 0u) ? funcName.UTF8String : nullptr;
+    const size_t wantLen = wantName ? strlen(wantName) : 0u;
+
+    uint64_t pubRelOff = 0ULL;
+    bool foundFn = false;
+    size_t cur = listStart;
+    for (uint32_t i = 0u; i < fnCount; ++i) {
+        if (!inside(cur, 4u, listEnd)) break;
+        const uint32_t recSz = rd32(s + cur);
+        if (recSz < 8u || !inside(cur, recSz, listEnd)) break;
+        const size_t recEnd = cur + recSz;
+        size_t p = cur + 4u;
+        bool nameMatch = (wantName == nullptr && fnCount == 1u);
+        uint64_t candPubOff = 0ULL;
+        bool hasOfft = false;
+        while (p + 4u <= recEnd) {
+            const uint8_t *tp = s + p;
+            p += 4u;
+            if (memcmp(tp, "ENDT", 4u) == 0) break;
+            if (!inside(p, 2u, recEnd)) break;
+            const uint16_t tlen = rd16(s + p);
+            p += 2u;
+            if (!inside(p, tlen, recEnd)) break;
+            const uint8_t *val = s + p;
+            p += tlen;
+            if (memcmp(tp, "NAME", 4u) == 0 && wantName != nullptr) {
+                size_t slen = tlen;
+                while (slen > 0u && val[slen - 1u] == 0u) --slen;
+                if (slen == wantLen && memcmp(val, wantName, wantLen) == 0) {
+                    nameMatch = true;
+                }
+            } else if (memcmp(tp, "OFFT", 4u) == 0 && tlen == 24u) {
+                candPubOff = rd64(val);
+                hasOfft = true;
+            }
+        }
+        if (nameMatch) {
+            pubRelOff = hasOfft ? candPubOff : 0ULL;
+            foundFn = true;
+            break;
+        }
+        cur = recEnd;
+    }
+    if (!foundFn && fnCount != 1u) return nil;
+    if (!inside((size_t)pubSecOff + (size_t)pubRelOff, 4u, (size_t)pubSecOff + (size_t)pubSecLen)) return nil;
+
+    const size_t pubRecStart = (size_t)pubSecOff + (size_t)pubRelOff;
+    const uint32_t pubRecSz = rd32(s + pubRecStart);
+    if (pubRecSz < 4u || !inside(pubRecStart, pubRecSz, (size_t)pubSecOff + (size_t)pubSecLen)) return nil;
+    const size_t pubRecEnd = pubRecStart + pubRecSz;
+
+    struct RawAttr {
+        NSString *name;
+        uint8_t index;
+        uint8_t flags;
+        MTLDataType type;
+    };
+    std::vector<RawAttr> attrs;
+    std::vector<MTLDataType> types;
+
+    size_t p = pubRecStart + 4u;
+    while (p + 4u <= pubRecEnd) {
+        const uint8_t *tp = s + p;
+        p += 4u;
+        if (memcmp(tp, "ENDT", 4u) == 0) break;
+        if (!inside(p, 2u, pubRecEnd)) break;
+        const uint16_t tlen = rd16(s + p);
+        p += 2u;
+        if (!inside(p, tlen, pubRecEnd)) break;
+        const uint8_t *val = s + p;
+        p += tlen;
+        if (memcmp(tp, "VATT", 4u) == 0 && tlen >= 2u) {
+            const uint16_t cnt = rd16(val);
+            size_t q = 2u;
+            for (uint16_t i = 0u; i < cnt && q < tlen; ++i) {
+                size_t z = q;
+                while (z < tlen && val[z] != 0u) ++z;
+                if (z + 2u >= tlen) break;
+                NSString *nm = [[NSString alloc] initWithBytes:(val + q) length:(z - q) encoding:NSUTF8StringEncoding] ?: @"";
+                const uint8_t idx = val[z + 1u];
+                const uint8_t flg = val[z + 2u];
+                attrs.push_back(RawAttr{nm, idx, flg, MTLDataTypeNone});
+                q = z + 3u;
+            }
+        } else if (memcmp(tp, "VATY", 4u) == 0 && tlen >= 2u) {
+            const uint16_t cnt = rd16(val);
+            if (tlen >= (size_t)2u + (size_t)cnt * 2u) {
+                for (uint16_t i = 0u; i < cnt; ++i) {
+                    types.push_back((MTLDataType)rd16(val + 2u + (size_t)i * 2u));
+                }
+            } else if (tlen >= (size_t)2u + (size_t)cnt) {
+                for (uint16_t i = 0u; i < cnt; ++i) {
+                    types.push_back((MTLDataType)val[2u + i]);
+                }
+            }
+        }
+    }
+    if (attrs.empty()) return nil;
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:attrs.size()];
+    for (size_t i = 0u; i < attrs.size(); ++i) {
+        const MTLDataType dt = (i < types.size()) ? types[i] : MTLDataTypeNone;
+        const BOOL active = (attrs[i].flags & 0x80u) != 0u;
+        const BOOL patchData = (attrs[i].flags & 0x01u) != 0u;
+        const BOOL patchCP = (attrs[i].flags & 0x02u) != 0u;
+        if (asStageInput) {
+            NMV2StageInputAttribute *a = [NMV2StageInputAttribute new];
+            a->_name = attrs[i].name;
+            a->_attributeIndex = (NSUInteger)attrs[i].index;
+            a->_attributeType = dt;
+            a->_active = active;
+            a->_patchData = patchData;
+            a->_patchControlPointData = patchCP;
+            [result addObject:a];
+        } else {
+            NMV2VertexAttribute *a = [NMV2VertexAttribute new];
+            a->_name = attrs[i].name;
+            a->_attributeIndex = (NSUInteger)attrs[i].index;
+            a->_attributeType = dt;
+            a->_active = active;
+            a->_patchData = patchData;
+            a->_patchControlPointData = patchCP;
+            [result addObject:a];
+        }
+    }
+    return [result copy];
+}
+
+- (NSArray<MTLAttribute *> *)stageInputAttributes {
+    NMV2_LOCK(self) {
+        if (_cachedStageInputAttributes) return _cachedStageInputAttributes;
+        NSArray<MTLAttribute *> *parsed = nm_v2_parse_mtlb_vertex_attributes(
+            _metallibData, _specializedName ?: _name, YES);
+        if (!parsed && _appleFunction && [_appleFunction respondsToSelector:@selector(stageInputAttributes)]) {
+            parsed = [_appleFunction stageInputAttributes];
+        }
+        _cachedStageInputAttributes = parsed ?: @[];
+        return _cachedStageInputAttributes;
+    }
+}
+- (NSArray<MTLVertexAttribute *> *)vertexAttributes {
+    if (_functionType != MTLFunctionTypeVertex) return @[];
+    NMV2_LOCK(self) {
+        if (_cachedVertexAttributes) return _cachedVertexAttributes;
+        NSArray<MTLVertexAttribute *> *parsed = nm_v2_parse_mtlb_vertex_attributes(
+            _metallibData, _specializedName ?: _name, NO);
+        if (!parsed && _appleFunction && [_appleFunction respondsToSelector:@selector(vertexAttributes)]) {
+            parsed = [_appleFunction vertexAttributes];
+        }
+        _cachedVertexAttributes = parsed ?: @[];
+        return _cachedVertexAttributes;
+    }
+}
 - (NSData *)_pluginReturnDataLocked {
     NMV2_LOCK(self) {
         return _pluginReturnData;
@@ -24220,7 +24515,16 @@ struct NMV2ReflectionObjectBuilder {
             }
             _metallibData = mtlb;
             _pluginReturnData = retData;
-            memcpy(_bitCodeHash, digest, sizeof(_bitCodeHash));
+            BOOL hashZero = YES;
+            for (size_t i = 0; i < sizeof(_bitCodeHash); ++i) {
+                if (_bitCodeHash[i] != 0u) {
+                    hashZero = NO;
+                    break;
+                }
+            }
+            if (hashZero) {
+                memcpy(_bitCodeHash, digest, sizeof(_bitCodeHash));
+            }
             _glirCompiled = YES;
         }
     }
@@ -25552,6 +25856,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_usesDescSet1 = src->_usesDescSet1;
     fn->_hasBindingReflection = src->_hasBindingReflection;
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(fn->_compiledBinaryHash, src->_compiledBinaryHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
     memcpy(fn->_airCacheKey, src->_airCacheKey, 32);
     fn->_hasAirCacheKey = src->_hasAirCacheKey;
@@ -25757,6 +26062,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
             if (!nm_v2_extract_fc_values(fn, fn->_constantValuesSnapshot, fcBuf, fn->_fcHash, error)) {
                 return nil;
             }
+            if (!fcBuf.empty()) {
+                CC_SHA256_CTX bchCtx;
+                CC_SHA256_Init(&bchCtx);
+                CC_SHA256_Update(&bchCtx, proto->_bitCodeHash, 32);
+                CC_SHA256_Update(&bchCtx, fn->_fcHash, 32);
+                CC_SHA256_Final(fn->_bitCodeHash, &bchCtx);
+            }
         }
         return fn;
     }
@@ -25776,6 +26088,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         if (cachedClone) {
             cachedClone->_constantValuesSnapshot = fn->_constantValuesSnapshot;
             return cachedClone;
+        }
+        if (!probeFc.empty()) {
+            CC_SHA256_CTX bchCtx;
+            CC_SHA256_Init(&bchCtx);
+            CC_SHA256_Update(&bchCtx, proto->_bitCodeHash, 32);
+            CC_SHA256_Update(&bchCtx, probeFcHash, 32);
+            CC_SHA256_Final(fn->_bitCodeHash, &bchCtx);
         }
     }
 
@@ -34237,9 +34556,28 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         } else {
             enc->_passOpenGLModeEnabled = NO;
         }
+        enc->_passYInvert = NO;
+        if (desc) {
+            static SEL sYInvSel = sel_registerName("yInvert");
+            for (NSUInteger ci = 0; ci < 8; ++ci) {
+                MTLRenderPassColorAttachmentDescriptor *ca = desc.colorAttachments[ci];
+                if (ca && ca.texture && [ca respondsToSelector:sYInvSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(ca, sYInvSel)) {
+                    enc->_passYInvert = YES;
+                    break;
+                }
+            }
+            if (!enc->_passYInvert) {
+                MTLRenderPassDepthAttachmentDescriptor *da = desc.depthAttachment;
+                if (da && da.texture && [da respondsToSelector:sYInvSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(da, sYInvSel)) {
+                    enc->_passYInvert = YES;
+                }
+            }
+        }
     }
-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
-    if (enc->_passOpenGLModeEnabled) {
+    // When pass-level openGLModeEnabled or yInvert is set, force emitting viewport/scissor and cull/winding state.
+    if (enc->_passOpenGLModeEnabled || enc->_passYInvert) {
         enc->_viewportScissorDirty = YES;
         enc->_depthBiasDirty = YES;
     } else {
@@ -40000,10 +40338,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     for (uint32_t i = 0; i < count; ++i) {
         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
         const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+        float vpOriginY = (float)vp.originY;
+        float vpHeight = (float)vp.height;
+        if (_passYInvert && _renderHeight > 0u) {
+            vpOriginY = (float)_renderHeight - vpOriginY;
+            vpHeight = -vpHeight;
+        }
         entries[i].origin_x = (float)vp.originX;
-        entries[i].origin_y = (float)vp.originY;
+        entries[i].origin_y = vpOriginY;
         entries[i].width = (float)vp.width;
-        entries[i].height = (float)vp.height;
+        entries[i].height = vpHeight;
         entries[i].znear = (float)vp.znear;
         entries[i].zfar = (float)vp.zfar;
         uint64_t sx = (uint64_t)sc.x;
@@ -40021,6 +40365,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const uint64_t maxH = (uint64_t)_renderHeight - sy;
                 if (sw > maxW) sw = maxW;
                 if (sh > maxH) sh = maxH;
+                if (_passYInvert && sh > 0u && sy + sh <= (uint64_t)_renderHeight) {
+                    sy = (uint64_t)_renderHeight - (sy + sh);
+                }
             }
         }
         entries[i].scissor_x = (uint32_t)sx;
@@ -40716,12 +41063,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             if (_pipeline->_binningSdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
             if (_pipeline->_binningVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
             bnd.cached_pso = _pipeline->_rustCachedPso;
+            const uint32_t effFrontCwPipe = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
             bnd.cached_cull_mode = _cullMode;
-            bnd.cached_front_facing_cw = _frontFacingCw;
+            bnd.cached_front_facing_cw = effFrontCwPipe;
         } else {
+            const uint32_t effFrontCwPipe = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
             pipeDesc = _pipeline->_descTemplate;
             pipeDesc.cull_mode = _cullMode;
-            pipeDesc.front_facing_cw = _frontFacingCw;
+            pipeDesc.front_facing_cw = effFrontCwPipe;
             const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
             const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
             bnd.pipe_desc = &pipeDesc;
@@ -40794,7 +41143,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
-            _passOpenGLModeEnabled || !_viewportTransformEnabled) {
+            _passOpenGLModeEnabled || _passYInvert || !_viewportTransformEnabled) {
             needDepthBias = YES;
         }
     }
@@ -40808,10 +41157,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         for (uint32_t i = 0; i < count; ++i) {
             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+            float vpOriginY = (float)vp.originY;
+            float vpHeight = (float)vp.height;
+            if (_passYInvert && _renderHeight > 0u) {
+                vpOriginY = (float)_renderHeight - vpOriginY;
+                vpHeight = -vpHeight;
+            }
             vpEntries[i].origin_x = (float)vp.originX;
-            vpEntries[i].origin_y = (float)vp.originY;
+            vpEntries[i].origin_y = vpOriginY;
             vpEntries[i].width = (float)vp.width;
-            vpEntries[i].height = (float)vp.height;
+            vpEntries[i].height = vpHeight;
             vpEntries[i].znear = (float)vp.znear;
             vpEntries[i].zfar = (float)vp.zfar;
             uint64_t sx = (uint64_t)sc.x;
@@ -40826,6 +41181,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     const uint64_t maxH = (uint64_t)_renderHeight - sy;
                     if (sw > maxW) sw = maxW;
                     if (sh > maxH) sh = maxH;
+                    if (_passYInvert && sh > 0u && sy + sh <= (uint64_t)_renderHeight) {
+                        sy = (uint64_t)_renderHeight - (sy + sh);
+                    }
                 }
             }
             vpEntries[i].scissor_x = (uint32_t)sx;
@@ -40849,10 +41207,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 
     if (needDepthBias) {
+        const uint32_t effFrontCw = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
         uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE |
                            NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE |
                            ((_cullMode & NM_DEPTH_BIAS_CULL_MASK) << NM_DEPTH_BIAS_CULL_SHIFT) |
-                           (_frontFacingCw ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
+                           (effFrontCw ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
         }
@@ -43055,7 +43414,7 @@ regularIndexed:
     _depthClipClamp = 0u;
     _viewportTransformEnabled = YES;
     _depthBiasDirty = YES;
-    if (_passOpenGLModeEnabled) {
+    if (_passOpenGLModeEnabled || _passYInvert) {
         _viewportScissorDirty = YES;
     }
     _pipelineStateDirty = NO;
@@ -44746,7 +45105,8 @@ static inline Class nm_v2_device_superclass(void) {
             const char *dis = getenv("NM_V2_DISABLE_METAL3_FAMILY");
             if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
             const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+            if (e && e[0] != '\0') return (e[0] != '0') ? YES : NO;
+            return nm_v2_is_webkit_gpu_or_angle_caller();
 #endif
         }
 #if !TARGET_OS_OSX
@@ -44805,6 +45165,9 @@ static inline Class nm_v2_device_superclass(void) {
         }
 #endif
         case MTLGPUFamilyApple4: {
+#if !TARGET_OS_OSX
+            if (nm_v2_is_webkit_gpu_or_angle_caller()) return YES;
+#endif
             // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
             // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
             // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
@@ -44822,6 +45185,15 @@ static inline Class nm_v2_device_superclass(void) {
             }();
             return sWsApple4;
         }
+#if !TARGET_OS_OSX
+        case MTLGPUFamilyApple5:
+        case MTLGPUFamilyApple6:
+        case MTLGPUFamilyApple7:
+            // ANGLE Metal (WebGL2 / OpenGL ES 3.0 + ASTC/ETC2/BC/FP16/FP32/4xMSAA/Aniso/FloatLinear)
+            // and WebKit WebGPU require Apple4..Apple7 on iOS; scope strictly to WebKit.GPU / ANGLE /
+            // WebGPU so SpringBoard / RenderBox / QuartzCore never assume Apple-private tile shaders.
+            return nm_v2_is_webkit_gpu_or_angle_caller();
+#endif
         default: {
             static const int sTestAppleFam = []() {
                 const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
@@ -46403,13 +46775,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
     }
     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
-    // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
-    // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v'/'420f' IOSurfaces).
+    // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505, 520, 525, 540, 543)
+    // vs explicit single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v'/'420f' IOSurfaces).
     // Formats 500..505 are wrapped by v546 nm_v2_wrap_ycbcr_rgb_texture() on both macOS and iOS
     // for exact BT.601/BT.709/BT.2020 GPU YCbCr->RGB conversion.
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid ||
+         (rawMtlFmt >= 500u && rawMtlFmt <= 505u) ||
+         rawMtlFmt == 520u || rawMtlFmt == 525u || rawMtlFmt == 540u || rawMtlFmt == 543u);
     if (bindBiPlanarYCbCr) {
         // Pure-GPU Mesa Turnip-standard 2-plane YCbCr -> BGRA8Unorm CSC (zero CPU pixel conversion):
         // keep supportsYCBCRFormats/supportsExtendedYUVFormats == NO and reject writable usages so
@@ -48753,7 +49127,7 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
 // and priority-orders waiters with pthread_override_qos_class_start_np active boost.
 static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
     if (qos == QOS_CLASS_UNSPECIFIED) return QOS_CLASS_USER_INTERACTIVE;
-    return qos < QOS_CLASS_UTILITY ? QOS_CLASS_UTILITY : qos;
+    return qos < QOS_CLASS_USER_INITIATED ? QOS_CLASS_USER_INITIATED : qos;
 }
 
 static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
@@ -49227,8 +49601,49 @@ static NSString *nm_v2_msl_modules_cache_dir(void) {
     static NSString *sDir = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
-                                              nullptr, YES, nullptr) copy];
+        NSString *writable = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
+                                                           nullptr, YES, nullptr);
+#if !TARGET_OS_OSX
+        // On iOS/iPadOS 27, strict Seatbelt sandboxes (such as com.apple.WebKit.GPU) cannot write
+        // Clang's monolithic_metal.pcm into process-private directories, causing every cold shader
+        // compile to re-parse metal_stdlib from scratch (~1.1s each). Clang cleanly consumes a
+        // read-only prebuilt module cache (-fmodules-cache-path), so prefer a ready shared system
+        // or bundle msl-modules cache whenever the process-private dir is unavailable or cold.
+        BOOL writableReady = NO;
+        if (writable.length > 0) {
+            NSString *ts = [writable stringByAppendingPathComponent:@"modules.timestamp"];
+            writableReady = (access(ts.fileSystemRepresentation, R_OK) == 0);
+        }
+        if (!writableReady) {
+            static constexpr const char *kSharedMslModDir =
+                "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules";
+            static constexpr const char *kSharedMslModTs =
+                "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules/modules.timestamp";
+            if (access(kSharedMslModTs, R_OK) == 0 && access(kSharedMslModDir, R_OK | X_OK) == 0) {
+                sDir = [[NSString stringWithUTF8String:kSharedMslModDir] copy];
+                return;
+            }
+            static constexpr const char *kSysExtMslModDir =
+                "/System/Library/Extensions/msl-modules";
+            static constexpr const char *kSysExtMslModTs =
+                "/System/Library/Extensions/msl-modules/modules.timestamp";
+            if (access(kSysExtMslModTs, R_OK) == 0 && access(kSysExtMslModDir, R_OK | X_OK) == 0) {
+                sDir = [[NSString stringWithUTF8String:kSysExtMslModDir] copy];
+                return;
+            }
+            NSBundle *bundle = [NSBundle bundleForClass:[NMV2Function class]];
+            NSString *resPath = bundle ? bundle.resourcePath : nil;
+            if (resPath.length > 0) {
+                NSString *bundleModDir = [resPath stringByAppendingPathComponent:@"msl-modules"];
+                NSString *bundleModTs = [bundleModDir stringByAppendingPathComponent:@"modules.timestamp"];
+                if (access(bundleModTs.fileSystemRepresentation, R_OK) == 0) {
+                    sDir = [bundleModDir copy];
+                    return;
+                }
+            }
+        }
+#endif
+        sDir = [writable copy];
     });
     return sDir;
 }
@@ -49421,7 +49836,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     BOOL metalNaming = NO;
     NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
     if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
-    if (!cacheDir || cacheDir.length == 0 || !sourceUtf8) return nil;
+    if (!sourceUtf8) return nil;
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     static const char kTag[] = "nm-v2-msl-v2\0";
@@ -49438,6 +49853,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     if (outDigest) {
         memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
     }
+    if (!cacheDir || cacheDir.length == 0) return nil;
     if (metalNaming) {
         // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
         //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
@@ -49456,6 +49872,70 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     }
     hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
     return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
+}
+
+// Bounded in-memory LRU cache for compiled MSL -> MTLB payloads so repeated shaders
+// (e.g. ANGLE WebGL2 vertex/fragment shaders and WebGPU WGSL shaders inside strict
+// Seatbelt sandboxes like com.apple.WebKit.GPU) hit RAM in <0.05 ms with zero disk I/O
+// and zero extra CPU/GPU power.
+struct NMV2MslMemCache {
+    static constexpr size_t kMaxEntries = 256u;
+    static constexpr size_t kMaxTotalBytes = 16u * 1024u * 1024u;
+    using Key = std::array<uint8_t, CC_SHA256_DIGEST_LENGTH>;
+    struct KeyHash {
+        size_t operator()(const Key &k) const noexcept {
+            size_t h = 0;
+            memcpy(&h, k.data(), sizeof(h));
+            return h;
+        }
+    };
+    struct Entry {
+        Key key;
+        NSData *mtlb = nil;
+    };
+    std::mutex mu;
+    std::list<Entry> lru;
+    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
+    size_t totalBytes = 0;
+
+    NSData *lookup(const uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+        Key k{};
+        memcpy(k.data(), digest, CC_SHA256_DIGEST_LENGTH);
+        std::lock_guard<std::mutex> g(mu);
+        auto it = map.find(k);
+        if (it == map.end()) return nil;
+        lru.splice(lru.begin(), lru, it->second);
+        return it->second->mtlb;
+    }
+
+    void store(const uint8_t digest[CC_SHA256_DIGEST_LENGTH], NSData *mtlb) {
+        if (!mtlb || mtlb.length < 4u || mtlb.length > (2u * 1024u * 1024u)) return;
+        Key k{};
+        memcpy(k.data(), digest, CC_SHA256_DIGEST_LENGTH);
+        std::lock_guard<std::mutex> g(mu);
+        auto it = map.find(k);
+        if (it != map.end()) {
+            totalBytes -= it->second->mtlb.length;
+            it->second->mtlb = mtlb;
+            totalBytes += mtlb.length;
+            lru.splice(lru.begin(), lru, it->second);
+        } else {
+            lru.push_front(Entry{k, mtlb});
+            map.emplace(k, lru.begin());
+            totalBytes += mtlb.length;
+        }
+        while (lru.size() > kMaxEntries || (totalBytes > kMaxTotalBytes && lru.size() > 1u)) {
+            auto back = std::prev(lru.end());
+            totalBytes -= back->mtlb.length;
+            map.erase(back->key);
+            lru.pop_back();
+        }
+    }
+};
+
+static NMV2MslMemCache &nm_v2_msl_mem_cache(void) {
+    static NMV2MslMemCache *sCache = new NMV2MslMemCache();
+    return *sCache;
 }
 
 static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
@@ -49558,6 +50038,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
+        if (NSData *memMtlb = nm_v2_msl_mem_cache().lookup(cacheDigest)) {
+            NSError *memErr = nil;
+            id<MTLLibrary> memLib = [self _newLibraryFromMetallibNSData:memMtlb error:&memErr];
+            if (memLib) {
+                if ([memLib isKindOfClass:[NMV2Library class]]) {
+                    nm_v2_library_adopt_compile_options((NMV2Library *)memLib, options);
+                }
+                return memLib;
+            }
+        }
         if (cachePath.length > 0) {
             // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
@@ -49581,6 +50071,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                     : nil;
                 if (cachedLib) {
+                    nm_v2_msl_mem_cache().store(cacheDigest, cachedMtlb);
                     if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                         nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                     }
@@ -49642,6 +50133,27 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         } else {
             metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
         }
+        // If Clang failed while using a read-only shared -fmodules-cache-path (e.g. an exotic
+        // language version or macro combination whose PCM hash is not pre-populated), retry once
+        // without -fmodules-cache-path so compilation never fails on a read-only module cache.
+        if ((!metallib || metallib.length < 4u) &&
+            cacheKeyArgs.length > 0 && ![cacheKeyArgs isEqualToString:compileArgs]) {
+            const char *fallbackOptStr = cacheKeyArgs.UTF8String ?: "";
+            const uint64_t fbOptBytes = (uint64_t)strlen(fallbackOptStr) + 1ULL;
+            std::vector<uint8_t> fbReq((size_t)(16ULL + sourceBytes + fbOptBytes), 0u);
+            memcpy(fbReq.data(), &sourceBytes, 8);
+            memcpy(fbReq.data() + 8, &fbOptBytes, 8);
+            memcpy(fbReq.data() + 16, srcUtf8.bytes, srcUtf8.length);
+            memcpy(fbReq.data() + 16 + sourceBytes, fallbackOptStr, (size_t)fbOptBytes);
+            NSString *fbWarn = nil;
+            NSString *fbFail = nil;
+            NSData *fbMtlb = nm_v2_mtlcompiler_codegen(13u, fbReq, &fbWarn, &fbFail);
+            if (fbMtlb && fbMtlb.length >= 4u) {
+                metallib = fbMtlb;
+                warnings = fbWarn;
+                failure = nil;
+            }
+        }
         if (metallib && metallib.length >= 4u) {
             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
             if (lib) {
@@ -49652,7 +50164,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
                                     warnings.UTF8String ?: "");
                 }
-                // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                // Populate in-memory cache and publish to disk cache strictly AFTER validation.
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
+                    nm_v2_msl_mem_cache().store(cacheDigest, metallib);
+                }
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                     const char *finalFs = cachePath.fileSystemRepresentation;
                     if (metalNaming) {
@@ -49841,6 +50356,32 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     }
     if (fn->_metallibData.length > 0u && fn->_metallibData.length <= kNMV2MaxAirBitcodeBytes) {
         CC_SHA256(fn->_metallibData.bytes, (CC_LONG)fn->_metallibData.length, fn->_bitCodeHash);
+    } else if (rawBytes != nullptr && rawLen > 0u) {
+        // Lazy GLIR/GLESIR functions are inserted into caller hash tables (such as
+        // AppleMetalGLRenderer's CFDictionary keyed on -[MTLFunction bitCodeHash]) before
+        // pipeline creation triggers _ensureGlirCompiled:. Populate an immutable digest now.
+        static const char kGlirHashTag[] = "nm-v2-glir-fn-v1";
+        const uint32_t fnTypeU32 = (uint32_t)effType;
+        const uint8_t glirBcType = fn->_glirBitcodeType;
+        const char *nameUtf8 = fn->_name.UTF8String ?: "";
+        const uint32_t nameLen = (uint32_t)strlen(nameUtf8);
+        const uint32_t rawLenU32 = (uint32_t)rawLen;
+        const uint32_t plugLenU32 = (plugData && plugData.length <= kNMV2MaxAirBitcodeBytes)
+            ? (uint32_t)plugData.length : 0u;
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        CC_SHA256_Update(&ctx, kGlirHashTag, (CC_LONG)(sizeof(kGlirHashTag) - 1u));
+        CC_SHA256_Update(&ctx, &fnTypeU32, (CC_LONG)sizeof(fnTypeU32));
+        CC_SHA256_Update(&ctx, &glirBcType, (CC_LONG)sizeof(glirBcType));
+        CC_SHA256_Update(&ctx, &nameLen, (CC_LONG)sizeof(nameLen));
+        if (nameLen > 0u) CC_SHA256_Update(&ctx, nameUtf8, (CC_LONG)nameLen);
+        CC_SHA256_Update(&ctx, &rawLenU32, (CC_LONG)sizeof(rawLenU32));
+        CC_SHA256_Update(&ctx, rawBytes, (CC_LONG)rawLenU32);
+        CC_SHA256_Update(&ctx, &plugLenU32, (CC_LONG)sizeof(plugLenU32));
+        if (plugLenU32 > 0u && plugData.bytes) {
+            CC_SHA256_Update(&ctx, plugData.bytes, (CC_LONG)plugLenU32);
+        }
+        CC_SHA256_Final(fn->_bitCodeHash, &ctx);
     }
     return fn;
 }
@@ -50728,6 +51269,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     }
     [fn _copyFunctionConstantMetadataFrom:src];
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(fn->_compiledBinaryHash, src->_compiledBinaryHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
     memcpy(fn->_airCacheKey, src->_airCacheKey, 32);
     fn->_hasAirCacheKey = src->_hasAirCacheKey;
@@ -50978,7 +51520,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (1ULL << 32); // Dynamic A740/A750 chip_id + bindless desc_set=0
     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
-        nm_v2_compiler_rev_str(), 2u, fn->_bitCodeHash, fn->_fcHash,
+        nm_v2_compiler_rev_str(), 2u, nm_v2_function_pso_hash(fn), fn->_fcHash,
         nullptr, 0u, 1u,
         linkedHashCount ? linkedHashes.data() : nullptr, linkedHashCount,
         layoutHash, specHash, featureBits, missingLinked, cacheDigest);
@@ -51631,8 +52173,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     {
         CC_SHA256_CTX ctx;
         CC_SHA256_Init(&ctx);
-        CC_SHA256_Update(&ctx, vsFn->_bitCodeHash, 32);
-        CC_SHA256_Update(&ctx, fsFn->_bitCodeHash, 32);
+        CC_SHA256_Update(&ctx, nm_v2_function_pso_hash(vsFn), 32);
+        CC_SHA256_Update(&ctx, nm_v2_function_pso_hash(fsFn), 32);
         CC_SHA256_Final(combinedShaderHash, &ctx);
     }
     uint8_t combinedFcHash[32]{};
@@ -53837,6 +54379,12 @@ static Class nm_v2_metal_device_class(void) {
                         (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
         objc_registerClassPair(cls);
         deviceCls = cls;
+#if !TARGET_OS_OSX
+        // UniXNU exposes kern.hv_vmm_present=1, which causes WebKit's WebGPU::Metal::isSupportedEnvironment()
+        // to reject adapter creation unless WebKitAllowWebGPUOnVMs is enabled. Register an in-memory
+        // default (zero disk I/O, never overrides explicit user settings) so WebGPU adapters succeed.
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"WebKitAllowWebGPUOnVMs": @YES}];
+#endif
     });
     return deviceCls;
 }
@@ -54878,6 +55426,497 @@ extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj) {
 extern "C" BOOL nm_v2_test_tex_has_iosurface_backing(id texObj) {
     NMV2Texture *t = (NMV2Texture *)texObj;
     return t ? t->_hasIosurfaceBacking : NO;
+}
+#endif
+
+#if TARGET_OS_IPHONE
+// Xiaomi 13 (fuxi) status bar layout hook: V57AP defaults to DynamicSplit (1206px island) or Fallback
+// (iPhone 8 flat bar) on a 1080x2400 / 1125x2436 panel; redirect to Split1125/Split1080 and nudge
+// leading/trailing regions cleanly inside the rounded corners & punch-hole.
+#include <objc/message.h>
+#include <objc/runtime.h>
+static Class (*fuxiOriginalSTUIProvider)(id, SEL);
+static Class (*fuxiOriginalUIKitProvider)(id, SEL);
+static void (*fuxiOriginalSTUILayout)(id, SEL);
+static void (*fuxiOriginalUIKitLayout)(id, SEL);
+static char fuxiStatusBarResetKey;
+static int fuxiSubclassHooks;
+
+static Class fuxiPreferredSplitClass(const char *primary, const char *fallback) {
+    Class c = objc_getClass(primary);
+    return c ? c : objc_getClass(fallback);
+}
+static Class fuxiPickProvider(Class chosen, const char *split1125, const char *split1080) {
+    const char *name = chosen ? class_getName(chosen) : "";
+    if (strstr(name, "DynamicSplit") || strstr(name, "Fallback")) {
+        Class replacement = fuxiPreferredSplitClass(split1125, split1080);
+        if (replacement) return replacement;
+    }
+    return chosen;
+}
+static Class fuxiSTUIProvider(id self, SEL command) {
+    return fuxiPickProvider(fuxiOriginalSTUIProvider(self, command),
+                            "STUIStatusBarVisualProvider_Split1125",
+                            "STUIStatusBarVisualProvider_Split1080");
+}
+static Class fuxiUIKitProvider(id self, SEL command) {
+    return fuxiPickProvider(fuxiOriginalUIKitProvider(self, command),
+                            "_UIStatusBarVisualProvider_Split1125",
+                            "_UIStatusBarVisualProvider_Split1080");
+}
+static void fuxiResetIfNeeded(id self) {
+    if (objc_getAssociatedObject(self, &fuxiStatusBarResetKey)) return;
+    objc_setAssociatedObject(self, &fuxiStatusBarResetKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    id provider = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("visualProvider"));
+    const char *name = provider ? object_getClassName(provider) : "";
+    if ((strstr(name, "DynamicSplit") || strstr(name, "Fallback")) &&
+        [self respondsToSelector:sel_registerName("resetVisualProvider")]) {
+        ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("resetVisualProvider"));
+    }
+}
+static void fuxiNudgeRegions(id bar) {
+    SEL regionsSel = sel_registerName("regions");
+    if (![bar respondsToSelector:regionsSel]) return;
+    double barW = 0;
+    if ([bar respondsToSelector:sel_registerName("bounds")]) {
+        struct FuxiRect { double x, y, w, h; };
+        struct FuxiRect b = ((struct FuxiRect (*)(id, SEL))objc_msgSend)(bar, sel_registerName("bounds"));
+        barW = b.w;
+    }
+    const double magX = (barW >= 370.0) ? 12.0 : 18.0;
+    const double magY = (barW >= 370.0) ? 6.0 : 7.0;
+    id regions = ((id (*)(id, SEL))objc_msgSend)(bar, regionsSel);
+    NSArray *list = [regions isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)regions allValues] :
+                    [regions isKindOfClass:[NSArray class]] ? (NSArray *)regions : nil;
+    for (id region in list) {
+        if (![region respondsToSelector:sel_registerName("identifier")] ||
+            ![region respondsToSelector:sel_registerName("contentView")]) continue;
+        id ident = ((id (*)(id, SEL))objc_msgSend)(region, sel_registerName("identifier"));
+        if (![ident isKindOfClass:[NSString class]]) continue;
+        NSString *name = [(NSString *)ident lowercaseString];
+        double dx = 0;
+        if ([name containsString:@"leading"]) dx = magX;
+        else if ([name containsString:@"trailing"]) dx = -magX;
+        else continue;
+        id view = ((id (*)(id, SEL))objc_msgSend)(region, sel_registerName("contentView"));
+        Class viewClass = objc_getClass("UIView");
+        SEL setTransform = sel_registerName("setTransform:");
+        if (!view || !viewClass || ![view isKindOfClass:viewClass] || ![view respondsToSelector:setTransform]) continue;
+        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, magY};
+        ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(view, setTransform, move);
+    }
+}
+static void fuxiSTUILayout(id self, SEL command) {
+    fuxiResetIfNeeded(self);
+    fuxiOriginalSTUILayout(self, command);
+    fuxiNudgeRegions(self);
+}
+static void fuxiUIKitLayout(id self, SEL command) {
+    fuxiResetIfNeeded(self);
+    fuxiOriginalUIKitLayout(self, command);
+    fuxiNudgeRegions(self);
+}
+static void fuxiHookSubclassPicker(const char *family, const char *split1125, const char *split1080) {
+    Class meta = objc_getMetaClass(family);
+    SEL picker = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
+    Method m = meta ? class_getInstanceMethod(meta, picker) : NULL;
+    if (!m || method_getImplementation(m) == NULL) return;
+    unsigned count = 0; BOOL own = NO;
+    Method *list = class_copyMethodList(meta, &count);
+    for (unsigned i = 0; i < count; ++i) if (list[i] == m) own = YES;
+    free(list);
+    if (!own) return;
+    typedef Class (*Picker)(id, SEL, id, id);
+    __block Picker original = (Picker)method_getImplementation(m);
+    const char *primary = split1125;
+    const char *fallback = split1080;
+    IMP wrapped = imp_implementationWithBlock(^Class(id cls, id screen, id info) {
+        Class chosen = original(cls, picker, screen, info);
+        const char *name = chosen ? class_getName(chosen) : "";
+        if (strstr(name, "Fallback") || strstr(name, "DynamicSplit")) {
+            Class replacement = fuxiPreferredSplitClass(primary, fallback);
+            if (replacement) return replacement;
+        }
+        return chosen;
+    });
+    if (method_setImplementation(m, wrapped)) ++fuxiSubclassHooks;
+}
+static void fuxiHookFallbackAlloc(const char *fallback, const char *split1125, const char *split1080) {
+    Class meta = objc_getMetaClass(fallback);
+    Class target = fuxiPreferredSplitClass(split1125, split1080);
+    if (!meta || !target) return;
+    SEL sel = sel_registerName("allocWithZone:");
+    IMP swap = imp_implementationWithBlock(^id(id cls, void *zone) {
+        (void)cls;
+        return ((id (*)(id, SEL, void *))objc_msgSend)((id)target, sel, zone);
+    });
+    Method m = class_getInstanceMethod(meta, sel);
+    if (m && !class_addMethod(meta, sel, swap, method_getTypeEncoding(m))) {
+        unsigned count = 0; BOOL own = NO;
+        Method *list = class_copyMethodList(meta, &count);
+        for (unsigned i = 0; i < count; ++i) if (list[i] == m) own = YES;
+        free(list);
+        if (own) method_setImplementation(m, swap);
+    }
+}
+static void fuxiHookStatusBars(void) {
+    static BOOL allocHooked;
+    if (!allocHooked && objc_getClass("STUIStatusBarVisualProvider_Fallback")) {
+        allocHooked = YES;
+        fuxiHookFallbackAlloc("STUIStatusBarVisualProvider_Fallback", "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+        fuxiHookFallbackAlloc("_UIStatusBarVisualProvider_Fallback", "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
+    }
+    if (!fuxiSubclassHooks) {
+        static const char *const stui[] = {"STUIStatusBarVisualProvider_iOS", "STUIStatusBarVisualProvider_Phone",
+                                           "STUIStatusBarVisualProvider_Split", "STUIStatusBarVisualProvider_DynamicSplit"};
+        static const char *const uikit[] = {"_UIStatusBarVisualProvider_iOS", "_UIStatusBarVisualProvider_Phone",
+                                            "_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider_DynamicSplit"};
+        for (unsigned i = 0; i < 4; ++i) {
+            fuxiHookSubclassPicker(stui[i], "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+            fuxiHookSubclassPicker(uikit[i], "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
+        }
+    }
+    SEL layout = sel_registerName("layoutSubviews");
+    if (!fuxiOriginalSTUILayout && objc_getClass("STUIStatusBar")) {
+        Class c = objc_getClass("STUIStatusBar");
+        Method m = class_getInstanceMethod(c, layout);
+        if (m) {
+            if (class_addMethod(c, layout, (IMP)fuxiSTUILayout, method_getTypeEncoding(m))) fuxiOriginalSTUILayout = (void (*)(id, SEL))method_getImplementation(m);
+            else fuxiOriginalSTUILayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiSTUILayout);
+        }
+    }
+    if (!fuxiOriginalUIKitLayout && objc_getClass("_UIStatusBar")) {
+        Class c = objc_getClass("_UIStatusBar");
+        Method m = class_getInstanceMethod(c, layout);
+        if (m) {
+            if (class_addMethod(c, layout, (IMP)fuxiUIKitLayout, method_getTypeEncoding(m))) fuxiOriginalUIKitLayout = (void (*)(id, SEL))method_getImplementation(m);
+            else fuxiOriginalUIKitLayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiUIKitLayout);
+        }
+    }
+    SEL selector = sel_registerName("_visualProviderClass");
+    if (!fuxiOriginalSTUIProvider && objc_getClass("STUIStatusBar")) {
+        Method m = class_getInstanceMethod(objc_getClass("STUIStatusBar"), selector);
+        if (m && method_getNumberOfArguments(m) == 2) fuxiOriginalSTUIProvider = (Class (*)(id, SEL))method_setImplementation(m, (IMP)fuxiSTUIProvider);
+    }
+    if (!fuxiOriginalUIKitProvider && objc_getClass("_UIStatusBar")) {
+        Method m = class_getInstanceMethod(objc_getClass("_UIStatusBar"), selector);
+        if (m && method_getNumberOfArguments(m) == 2) fuxiOriginalUIKitProvider = (Class (*)(id, SEL))method_setImplementation(m, (IMP)fuxiUIKitProvider);
+    }
+}
+/* ---- Xiaomi 13 (fuxi) Tap-to-Wake / Raise-to-Wake / Auto-Brightness Settings toggles ---- */
+#include <sys/sysctl.h>
+static NSString * const kFuxiWakeDomain = @"org.unixnu.fuxi.displaywake";
+
+static int fuxiReadKernelWake(const char *name, int fallback) {
+    int val = fallback;
+    size_t len = sizeof(val);
+    if (sysctlbyname(name, &val, &len, NULL, 0) == 0) return val ? 1 : 0;
+    return fallback;
+}
+static void fuxiWriteKernelWake(const char *name, int val) {
+    int v = val ? 1 : 0;
+    (void)sysctlbyname(name, NULL, NULL, &v, sizeof(v));
+}
+static void fuxiSaveWakePref(NSString *key, BOOL on) {
+    CFPreferencesSetAppValue((__bridge CFStringRef)key, on ? kCFBooleanTrue : kCFBooleanFalse,
+                             (__bridge CFStringRef)kFuxiWakeDomain);
+    CFPreferencesAppSynchronize((__bridge CFStringRef)kFuxiWakeDomain);
+}
+static BOOL fuxiLoadWakePref(NSString *key, BOOL defVal) {
+    Boolean exists = false;
+    Boolean v = CFPreferencesGetAppBooleanValue((__bridge CFStringRef)key,
+                                                (__bridge CFStringRef)kFuxiWakeDomain, &exists);
+    return exists ? (v ? YES : NO) : defVal;
+}
+static id fuxiBrightnessClient(void) {
+    static id client = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY);
+        Class cls = objc_getClass("BrightnessSystemClient");
+        if (cls) client = [[cls alloc] init];
+    });
+    return client;
+}
+static BOOL fuxiReadAutoBrightness(void) {
+    id client = fuxiBrightnessClient();
+    if (client) {
+        SEL copySel = sel_registerName("copyPropertyForKey:");
+        if ([client respondsToSelector:copySel]) {
+            id val = ((id (*)(id, SEL, id))objc_msgSend)(client, copySel, @"DisplayAutoBrightnessEnabled");
+            if (!val) val = ((id (*)(id, SEL, id))objc_msgSend)(client, copySel, @"AutoBrightnessEnabled");
+            if ([val respondsToSelector:@selector(boolValue)]) return [val boolValue];
+        }
+    }
+    Boolean exists = false;
+    Boolean bk = CFPreferencesGetAppBooleanValue(CFSTR("BKEnableALS"), CFSTR("com.apple.backboardd"), &exists);
+    return exists ? (bk ? YES : NO) : fuxiLoadWakePref(@"AutoBrightness", YES);
+}
+static void fuxiWriteAutoBrightness(BOOL on) {
+    fuxiSaveWakePref(@"AutoBrightness", on);
+    CFPreferencesSetAppValue(CFSTR("BKEnableALS"), on ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR("com.apple.backboardd"));
+    CFPreferencesAppSynchronize(CFSTR("com.apple.backboardd"));
+    id client = fuxiBrightnessClient();
+    if (client) {
+        SEL setSel = sel_registerName("setProperty:forKey:");
+        if ([client respondsToSelector:setSel]) {
+            NSNumber *num = on ? @YES : @NO;
+            ((BOOL (*)(id, SEL, id, id))objc_msgSend)(client, setSel, num, @"DisplayAutoBrightnessEnabled");
+            ((BOOL (*)(id, SEL, id, id))objc_msgSend)(client, setSel, num, @"AutoBrightnessEnabled");
+        }
+    }
+}
+static BOOL fuxiWakeReturnYes(id self, SEL cmd) { (void)self; (void)cmd; return YES; }
+static id (*gFuxiOrigCopyProp)(id, SEL, id);
+static id fuxiWakeCopyProp(id self, SEL cmd, id key) {
+    id res = gFuxiOrigCopyProp ? gFuxiOrigCopyProp(self, cmd, key) : nil;
+    if ([key isKindOfClass:[NSString class]]) {
+        NSString *k = (NSString *)key;
+        if ([k isEqualToString:@"AutoBrightnessSupported"] ||
+            [k isEqualToString:@"DisplayAutoBrightnessSupported"]) return @YES;
+        if ([k isEqualToString:@"Supported"] && !res) return @YES;
+    }
+    return res;
+}
+static BOOL fuxiWakeIsZh(void) {
+    NSString *first = [NSLocale preferredLanguages].firstObject;
+    return first && [first hasPrefix:@"zh"];
+}
+static void fuxiHandleWakeSpecifierWrite(id spec, id val) {
+    if (!spec || ![val respondsToSelector:@selector(boolValue)]) return;
+    BOOL on = [val boolValue];
+    NSString *ident = [spec respondsToSelector:sel_registerName("identifier")]
+        ? ((id (*)(id, SEL))objc_msgSend)(spec, sel_registerName("identifier")) : nil;
+    NSString *key = [spec respondsToSelector:sel_registerName("propertyForKey:")]
+        ? ((id (*)(id, SEL, id))objc_msgSend)(spec, sel_registerName("propertyForKey:"), @"key") : nil;
+    NSString *name = [spec respondsToSelector:sel_registerName("name")]
+        ? ((id (*)(id, SEL))objc_msgSend)(spec, sel_registerName("name")) : nil;
+    NSString *all = [NSString stringWithFormat:@"%@|%@|%@", ident ?: @"", key ?: @"", name ?: @""];
+    if ([all rangeOfString:@"RAISE_TO_WAKE" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [all rangeOfString:@"RaiseToWake" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [all rangeOfString:@"抬起唤醒"].location != NSNotFound ||
+        [all rangeOfString:@"Raise to Wake" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        fuxiWriteKernelWake("kern.fuxi_rtw", on ? 1 : 0);
+        fuxiSaveWakePref(@"RaiseToWake", on);
+    } else if ([all rangeOfString:@"TAP_TO_WAKE" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+               [all rangeOfString:@"TapToWake" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+               [all rangeOfString:@"轻点唤醒"].location != NSNotFound ||
+               [all rangeOfString:@"Tap to Wake" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        fuxiWriteKernelWake("kern.fuxi_ttw", on ? 1 : 0);
+        fuxiSaveWakePref(@"TapToWake", on);
+    } else if ([all rangeOfString:@"AUTO_BRIGHTNESS" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+               [all rangeOfString:@"AutoBrightness" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+               [all rangeOfString:@"自动亮度"].location != NSNotFound ||
+               [all rangeOfString:@"Auto-Brightness" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        fuxiWriteAutoBrightness(on);
+    }
+}
+static id fuxiGetRaiseToWake(id self, SEL cmd, id spec) {
+    (void)self; (void)cmd; (void)spec;
+    return @(fuxiReadKernelWake("kern.fuxi_rtw", fuxiLoadWakePref(@"RaiseToWake", YES) ? 1 : 0) != 0);
+}
+static void fuxiSetRaiseToWakeMethod(id self, SEL cmd, id val, id spec) {
+    (void)self; (void)cmd; (void)spec;
+    if ([val respondsToSelector:@selector(boolValue)]) {
+        BOOL on = [val boolValue];
+        fuxiWriteKernelWake("kern.fuxi_rtw", on ? 1 : 0);
+        fuxiSaveWakePref(@"RaiseToWake", on);
+    }
+}
+static id fuxiGetTapToWake(id self, SEL cmd, id spec) {
+    (void)self; (void)cmd; (void)spec;
+    return @(fuxiReadKernelWake("kern.fuxi_ttw", fuxiLoadWakePref(@"TapToWake", YES) ? 1 : 0) != 0);
+}
+static void fuxiSetTapToWakeMethod(id self, SEL cmd, id val, id spec) {
+    (void)self; (void)cmd; (void)spec;
+    if ([val respondsToSelector:@selector(boolValue)]) {
+        BOOL on = [val boolValue];
+        fuxiWriteKernelWake("kern.fuxi_ttw", on ? 1 : 0);
+        fuxiSaveWakePref(@"TapToWake", on);
+    }
+}
+static id fuxiGetAutoBrightness(id self, SEL cmd, id spec) {
+    (void)self; (void)cmd; (void)spec;
+    return @(fuxiReadAutoBrightness());
+}
+static void fuxiSetAutoBrightnessMethod(id self, SEL cmd, id val, id spec) {
+    (void)self; (void)cmd; (void)spec;
+    if ([val respondsToSelector:@selector(boolValue)]) fuxiWriteAutoBrightness([val boolValue]);
+}
+static id fuxiMakeSwitchSpecifier(NSString *title, NSString *ident, id target, SEL getter, SEL setter) {
+    Class psSpecCls = objc_getClass("PSSpecifier");
+    if (!psSpecCls) return nil;
+    SEL createSel = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
+    if (![psSpecCls respondsToSelector:createSel]) return nil;
+    id spec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
+        psSpecCls, createSel, title, target, setter, getter, Nil, 6LL, Nil);
+    if (spec && [spec respondsToSelector:sel_registerName("setIdentifier:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(spec, sel_registerName("setIdentifier:"), ident);
+    }
+    return spec;
+}
+static void fuxiInjectMissingSpecifiers(id controller) {
+    if (!controller || ![controller respondsToSelector:sel_registerName("specifiers")]) return;
+    id specs = ((id (*)(id, SEL))objc_msgSend)(controller, sel_registerName("specifiers"));
+    if (![specs isKindOfClass:[NSArray class]]) return;
+    NSArray *arr = (NSArray *)specs;
+    if (arr.count == 0) return;
+    NSString *clsName = NSStringFromClass([controller class]) ?: @"";
+    BOOL isDisplayBrightness = ([clsName rangeOfString:@"DisplayAndBrightness" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                [clsName isEqualToString:@"DBSSettingsController"]);
+    BOOL isTouch = ([clsName rangeOfString:@"TouchAndReachability" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [clsName rangeOfString:@"AXTouch" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    BOOL isDisplayText = ([clsName rangeOfString:@"DisplayText" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                          [clsName rangeOfString:@"AXDisplayController" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    BOOL hasRaiseToWake = NO, hasTapToWake = NO, hasAutoBrightness = NO;
+    id afterAutoLock = nil, afterReachability = nil;
+    for (id s in arr) {
+        NSString *u = ([s respondsToSelector:sel_registerName("identifier")]
+            ? ((id (*)(id, SEL))objc_msgSend)(s, sel_registerName("identifier")) : nil) ?: @"";
+        NSString *n = ([s respondsToSelector:sel_registerName("name")]
+            ? ((id (*)(id, SEL))objc_msgSend)(s, sel_registerName("name")) : nil) ?: @"";
+        if ([u isEqualToString:@"AUTOLOCK"] || [u isEqualToString:@"AUTO_LOCK"] ||
+            [n rangeOfString:@"自动锁定"].location != NSNotFound ||
+            [n rangeOfString:@"Auto-Lock" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            isDisplayBrightness = YES; afterAutoLock = s;
+        }
+        if ([u isEqualToString:@"BRIGHTNESS"] || [u isEqualToString:@"NIGHT_SHIFT"] ||
+            [u isEqualToString:@"TRUE_TONE"] || [u isEqualToString:@"APPEARANCE_GROUP"]) isDisplayBrightness = YES;
+        if ([u rangeOfString:@"RAISE_TO_WAKE" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [u rangeOfString:@"RaiseToWake" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [n rangeOfString:@"抬起唤醒"].location != NSNotFound ||
+            [n rangeOfString:@"Raise to Wake" options:NSCaseInsensitiveSearch].location != NSNotFound) hasRaiseToWake = YES;
+        if ([u isEqualToString:@"REACHABILITY"] || [u isEqualToString:@"Reachability"] ||
+            [n rangeOfString:@"便捷访问"].location != NSNotFound ||
+            [n rangeOfString:@"Reachability" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            isTouch = YES; afterReachability = s;
+        }
+        if ([u isEqualToString:@"ASSISTIVE_TOUCH"] || [u isEqualToString:@"HAPTIC_TOUCH"] ||
+            [u isEqualToString:@"TOUCH_ACCOMMODATIONS"] || [u isEqualToString:@"BACK_TAP"] ||
+            [n rangeOfString:@"辅助触控"].location != NSNotFound ||
+            [n rangeOfString:@"触控调节"].location != NSNotFound) isTouch = YES;
+        if ([u rangeOfString:@"TAP_TO_WAKE" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [u rangeOfString:@"TapToWake" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [n rangeOfString:@"轻点唤醒"].location != NSNotFound ||
+            [n rangeOfString:@"Tap to Wake" options:NSCaseInsensitiveSearch].location != NSNotFound) hasTapToWake = YES;
+        if ([u isEqualToString:@"REDUCE_WHITE_POINT"] || [u isEqualToString:@"SMART_INVERT"] ||
+            [u isEqualToString:@"INVERT_COLORS"] || [u isEqualToString:@"REDUCE_TRANSPARENCY"] ||
+            [n rangeOfString:@"降低白点值"].location != NSNotFound ||
+            [n rangeOfString:@"智能反转"].location != NSNotFound) isDisplayText = YES;
+        if ([u rangeOfString:@"AUTO_BRIGHTNESS" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [u rangeOfString:@"AutoBrightness" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [n rangeOfString:@"自动亮度"].location != NSNotFound ||
+            [n rangeOfString:@"Auto-Brightness" options:NSCaseInsensitiveSearch].location != NSNotFound) hasAutoBrightness = YES;
+    }
+    SEL insertAfterSel = sel_registerName("insertSpecifier:afterSpecifier:animated:");
+    SEL addSel = sel_registerName("addSpecifier:animated:");
+    if (isDisplayBrightness && !hasRaiseToWake) {
+        id spec = fuxiMakeSwitchSpecifier(fuxiWakeIsZh() ? @"抬起唤醒" : @"Raise to Wake", @"FUXI_RAISE_TO_WAKE",
+                                          controller, sel_registerName("fuxiGetRaiseToWake:"), sel_registerName("fuxiSetRaiseToWake:specifier:"));
+        if (spec) {
+            if (afterAutoLock && [controller respondsToSelector:insertAfterSel])
+                ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(controller, insertAfterSel, spec, afterAutoLock, NO);
+            else if ([controller respondsToSelector:addSel])
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(controller, addSel, spec, NO);
+        }
+    }
+    if (isTouch && !hasTapToWake) {
+        id spec = fuxiMakeSwitchSpecifier(fuxiWakeIsZh() ? @"轻点唤醒" : @"Tap to Wake", @"FUXI_TAP_TO_WAKE",
+                                          controller, sel_registerName("fuxiGetTapToWake:"), sel_registerName("fuxiSetTapToWake:specifier:"));
+        if (spec) {
+            if (afterReachability && [controller respondsToSelector:insertAfterSel])
+                ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(controller, insertAfterSel, spec, afterReachability, NO);
+            else if ([controller respondsToSelector:addSel])
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(controller, addSel, spec, NO);
+        }
+    }
+    if (isDisplayText && !hasAutoBrightness) {
+        id spec = fuxiMakeSwitchSpecifier(fuxiWakeIsZh() ? @"自动亮度调节" : @"Auto-Brightness", @"FUXI_AUTO_BRIGHTNESS",
+                                          controller, sel_registerName("fuxiGetAutoBrightness:"), sel_registerName("fuxiSetAutoBrightness:specifier:"));
+        if (spec && [controller respondsToSelector:addSel])
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(controller, addSel, spec, NO);
+    }
+}
+static void (*gFuxiOrigViewWillAppear)(id, SEL, BOOL);
+static void fuxiWakeViewWillAppear(id self, SEL cmd, BOOL animated) {
+    if (gFuxiOrigViewWillAppear) gFuxiOrigViewWillAppear(self, cmd, animated);
+    fuxiInjectMissingSpecifiers(self);
+}
+static id (*gFuxiOrigPerformSetter)(id, SEL, id);
+static id fuxiWakePerformSetter(id self, SEL cmd, id val) {
+    id res = gFuxiOrigPerformSetter ? gFuxiOrigPerformSetter(self, cmd, val) : nil;
+    fuxiHandleWakeSpecifierWrite(self, val);
+    return res;
+}
+static void (*gFuxiOrigSetPrefVal)(id, SEL, id, id);
+static void fuxiWakeSetPrefVal(id self, SEL cmd, id val, id spec) {
+    if (gFuxiOrigSetPrefVal) gFuxiOrigSetPrefVal(self, cmd, val, spec);
+    fuxiHandleWakeSpecifierWrite(spec, val);
+}
+static void fuxiWakeHookInst(const char *clsName, const char *selName, IMP repl, IMP *origOut) {
+    Class c = objc_getClass(clsName);
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, sel_registerName(selName));
+    if (!m || method_getImplementation(m) == repl) return;
+    IMP prev = method_setImplementation(m, repl);
+    if (origOut && !*origOut) *origOut = prev;
+}
+static void fuxiWakeHookCls(const char *clsName, const char *selName, IMP repl) {
+    Class c = objc_getClass(clsName);
+    if (!c) return;
+    Method m = class_getClassMethod(c, sel_registerName(selName));
+    if (m) method_setImplementation(m, repl);
+}
+static void fuxiInstallDisplayWakeHooks(void) {
+    const char *prog = getprogname();
+    if (!prog) return;
+    if (strcmp(prog, "Preferences") != 0 && strcmp(prog, "Settings") != 0 && strcmp(prog, "SpringBoard") != 0) return;
+    dlopen("/System/Library/Frameworks/CoreMotion.framework/CoreMotion", RTLD_LAZY);
+    fuxiWakeHookCls("CMWakeGestureManager", "isWakeGestureAvailable", (IMP)fuxiWakeReturnYes);
+    fuxiWakeHookCls("CMWakeGestureManager", "isWakeGestureOverrideEnabled", (IMP)fuxiWakeReturnYes);
+    dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
+    dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY);
+    fuxiWakeHookInst("AXSettings", "tapToWakeSupported", (IMP)fuxiWakeReturnYes, NULL);
+    fuxiWakeHookCls("AXSettings", "tapToWakeSupported", (IMP)fuxiWakeReturnYes);
+    fuxiWakeHookInst("BrightnessSystemClient", "isAutoBrightnessSupported", (IMP)fuxiWakeReturnYes, NULL);
+    fuxiWakeHookInst("BrightnessSystemClient", "copyPropertyForKey:", (IMP)fuxiWakeCopyProp, (IMP *)&gFuxiOrigCopyProp);
+    if (strcmp(prog, "Preferences") == 0 || strcmp(prog, "Settings") == 0) {
+        dlopen("/System/Library/PrivateFrameworks/Preferences.framework/Preferences", RTLD_LAZY);
+        Class psList = objc_getClass("PSListController");
+        if (psList) {
+            class_addMethod(psList, sel_registerName("fuxiGetRaiseToWake:"), (IMP)fuxiGetRaiseToWake, "@@:@");
+            class_addMethod(psList, sel_registerName("fuxiSetRaiseToWake:specifier:"), (IMP)fuxiSetRaiseToWakeMethod, "v@:@@");
+            class_addMethod(psList, sel_registerName("fuxiGetTapToWake:"), (IMP)fuxiGetTapToWake, "@@:@");
+            class_addMethod(psList, sel_registerName("fuxiSetTapToWake:specifier:"), (IMP)fuxiSetTapToWakeMethod, "v@:@@");
+            class_addMethod(psList, sel_registerName("fuxiGetAutoBrightness:"), (IMP)fuxiGetAutoBrightness, "@@:@");
+            class_addMethod(psList, sel_registerName("fuxiSetAutoBrightness:specifier:"), (IMP)fuxiSetAutoBrightnessMethod, "v@:@@");
+            fuxiWakeHookInst("PSListController", "viewWillAppear:", (IMP)fuxiWakeViewWillAppear, (IMP *)&gFuxiOrigViewWillAppear);
+            fuxiWakeHookInst("PSListController", "setPreferenceValue:specifier:", (IMP)fuxiWakeSetPrefVal, (IMP *)&gFuxiOrigSetPrefVal);
+        }
+        fuxiWakeHookInst("PSSpecifier", "performSetterWithValue:", (IMP)fuxiWakePerformSetter, (IMP *)&gFuxiOrigPerformSetter);
+    }
+}
+
+__attribute__((constructor)) static void fuxiStatusBarInit(void) {
+    const char *prog = getprogname();
+    if (prog && strcmp(prog, "SpringBoard") == 0) {
+        fuxiWriteKernelWake("kern.fuxi_ttw", fuxiLoadWakePref(@"TapToWake", YES) ? 1 : 0);
+        fuxiWriteKernelWake("kern.fuxi_rtw", fuxiLoadWakePref(@"RaiseToWake", YES) ? 1 : 0);
+    }
+    if (prog && (strcmp(prog, "SpringBoard") == 0 ||
+                 strcmp(prog, "Preferences") == 0 ||
+                 strcmp(prog, "Settings") == 0)) {
+        (void)dlopen("/usr/lib/libhakios-passcode.dylib", RTLD_NOW | RTLD_GLOBAL);
+        (void)dlopen("/usr/lib/libfuxi-display-wake.dylib", RTLD_NOW | RTLD_GLOBAL);
+    }
+    fuxiHookStatusBars();
+    for (int i = 1; i <= 5; ++i) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            fuxiHookStatusBars();
+        });
+    }
 }
 #endif
 
