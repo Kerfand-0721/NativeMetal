@@ -45085,12 +45085,13 @@ static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
         const char *dis = getenv("NM_V2_DISABLE_WEBKIT_APPLE7");
         sDisabled = (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
         const char *pn = getprogname();
-        sIsWebKitGpu = (pn && strstr(pn, "WebKit.GPU") != nullptr) ? YES : NO;
+        sIsWebKitGpu = (pn && (strstr(pn, "WebKit.GPU") != nullptr ||
+                               strstr(pn, "WebKit.WebContent") != nullptr)) ? YES : NO;
     });
     if (sDisabled) return NO;
     if (sIsWebKitGpu) return YES;
-    void *bt[4] = {nullptr, nullptr, nullptr, nullptr};
-    const int n = backtrace(bt, 4);
+    void *bt[8] = {};
+    const int n = backtrace(bt, 8);
     for (int i = 1; i < n; ++i) {
         if (!bt[i]) continue;
         Dl_info caller{};
