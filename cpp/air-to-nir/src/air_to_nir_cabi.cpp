@@ -617,7 +617,7 @@ const char *nm_air_compiler_revision(void) {
         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
         // with pre-merge disk caches.
-        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v123-fsnosalu-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -2647,7 +2647,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
     bool use_cs_nosalu = false;
     if ((entry->stage == nm::air::AirStage::Compute ||
-         (entry->stage == nm::air::AirStage::Fragment && !use_gfx_preamble)) &&
+         entry->stage == nm::air::AirStage::Fragment) &&
         compiler->ir3_nosalu != nullptr) {
         const bool is_compute = (entry->stage == nm::air::AirStage::Compute);
         if (is_compute) {
@@ -2713,12 +2713,12 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             else if (nosalu_env[0] == '0') use_cs_nosalu = false;
         }
     }
-    void *ir3_handle = use_gfx_preamble
-        ? compiler->ir3_gfx
-        : (use_cs_nosalu ? compiler->ir3_nosalu : compiler->ir3);
-    void *ir3_safe_handle = use_gfx_preamble
-        ? compiler->ir3_gfx_safe
-        : (use_cs_nosalu ? compiler->ir3_nosalu_safe : compiler->ir3_safe);
+    void *ir3_handle = use_cs_nosalu
+        ? compiler->ir3_nosalu
+        : (use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3);
+    void *ir3_safe_handle = use_cs_nosalu
+        ? compiler->ir3_nosalu_safe
+        : (use_gfx_preamble ? compiler->ir3_gfx_safe : compiler->ir3_safe);
 #else
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
