@@ -45076,34 +45076,6 @@ static inline Class nm_v2_device_superclass(void) {
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
-#if !TARGET_OS_OSX
-static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
-    static BOOL sDisabled = NO;
-    static BOOL sIsWebKitGpu = NO;
-    static dispatch_once_t sOnce;
-    dispatch_once(&sOnce, ^{
-        const char *dis = getenv("NM_V2_DISABLE_WEBKIT_APPLE7");
-        sDisabled = (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
-        const char *pn = getprogname();
-        sIsWebKitGpu = (pn && (strstr(pn, "WebKit.GPU") != nullptr ||
-                               strstr(pn, "WebKit.WebContent") != nullptr)) ? YES : NO;
-    });
-    if (sDisabled) return NO;
-    if (sIsWebKitGpu) return YES;
-    void *bt[8] = {};
-    const int n = backtrace(bt, 8);
-    for (int i = 1; i < n; ++i) {
-        if (!bt[i]) continue;
-        Dl_info caller{};
-        if (dladdr(bt[i], &caller) && caller.dli_fname &&
-            (strstr(caller.dli_fname, "libANGLE-shared.dylib") != nullptr ||
-             strstr(caller.dli_fname, "/WebGPU.framework/") != nullptr)) {
-            return YES;
-        }
-    }
-    return NO;
-}
-#endif
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
