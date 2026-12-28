@@ -5169,7 +5169,7 @@ static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
 }
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
-    return nm_v2_is_window_server_proc() ? 256u : 128u;
+    return 256u;
 }
 // Locked lookup and single-entry eviction. Release a displaced pipeline
 // after unlocking because its teardown can re-enter the slab and BO pools.
@@ -49980,23 +49980,30 @@ struct NMV2MslMemCache {
     struct Entry {
         Key key;
         NSData *mtlb = nil;
+        NMV2Library *parsedLib = nil;
     };
     std::mutex mu;
     std::list<Entry> lru;
     std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
     size_t totalBytes = 0;
 
-    NSData *lookup(const uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+    NSData *lookup(const uint8_t digest[CC_SHA256_DIGEST_LENGTH],
+                   id<MTLDevice> dev = nil,
+                   NMV2Library **outParsedLib = nullptr) {
+        if (outParsedLib) *outParsedLib = nil;
         Key k{};
         memcpy(k.data(), digest, CC_SHA256_DIGEST_LENGTH);
         std::lock_guard<std::mutex> g(mu);
         auto it = map.find(k);
         if (it == map.end()) return nil;
         lru.splice(lru.begin(), lru, it->second);
+        if (outParsedLib && dev && it->second->parsedLib && it->second->parsedLib->_device == dev) {
+            *outParsedLib = it->second->parsedLib;
+        }
         return it->second->mtlb;
     }
 
-    void store(const uint8_t digest[CC_SHA256_DIGEST_LENGTH], NSData *mtlb) {
+    void store(const uint8_t digest[CC_SHA256_DIGEST_LENGTH], NSData *mtlb, NMV2Library *parsedLib = nil) {
         if (!mtlb || mtlb.length < 4u || mtlb.length > (2u * 1024u * 1024u)) return;
         Key k{};
         memcpy(k.data(), digest, CC_SHA256_DIGEST_LENGTH);
@@ -50005,10 +50012,11 @@ struct NMV2MslMemCache {
         if (it != map.end()) {
             totalBytes -= it->second->mtlb.length;
             it->second->mtlb = mtlb;
+            if (parsedLib) it->second->parsedLib = parsedLib;
             totalBytes += mtlb.length;
             lru.splice(lru.begin(), lru, it->second);
         } else {
-            lru.push_front(Entry{k, mtlb});
+            lru.push_front(Entry{k, mtlb, parsedLib});
             map.emplace(k, lru.begin());
             totalBytes += mtlb.length;
         }
@@ -50126,12 +50134,25 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
-        if (NSData *memMtlb = nm_v2_msl_mem_cache().lookup(cacheDigest)) {
+        NMV2Library *cachedParsedLib = nil;
+        if (NSData *memMtlb = nm_v2_msl_mem_cache().lookup(cacheDigest, (id<MTLDevice>)self, &cachedParsedLib)) {
+            if (cachedParsedLib && (!options || options.libraries.count == 0)) {
+                // Lightweight wrapper sharing immutable parsed MTLB & prototype NMV2Functions
+                // (avoids re-parsing MTLB/LLVM bitcode on repeated shaders).
+                NMV2Library *wrapper = [[NMV2Library alloc] init];
+                wrapper->_device = (id<MTLDevice>)self;
+                wrapper->_metallibData = cachedParsedLib->_metallibData;
+                wrapper->_functions = [cachedParsedLib->_functions mutableCopy];
+                wrapper->_externFunctionNames = cachedParsedLib->_externFunctionNames;
+                wrapper->_isOpenCL = cachedParsedLib->_isOpenCL;
+                return wrapper;
+            }
             NSError *memErr = nil;
             id<MTLLibrary> memLib = [self _newLibraryFromMetallibNSData:memMtlb error:&memErr];
             if (memLib) {
                 if ([memLib isKindOfClass:[NMV2Library class]]) {
                     nm_v2_library_adopt_compile_options((NMV2Library *)memLib, options);
+                    nm_v2_msl_mem_cache().store(cacheDigest, memMtlb, (NMV2Library *)memLib);
                 }
                 return memLib;
             }
@@ -50159,7 +50180,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                     : nil;
                 if (cachedLib) {
-                    nm_v2_msl_mem_cache().store(cacheDigest, cachedMtlb);
+                    NMV2Library *parsedNmv2 = [cachedLib isKindOfClass:[NMV2Library class]] ? (NMV2Library *)cachedLib : nil;
+                    nm_v2_msl_mem_cache().store(cacheDigest, cachedMtlb, parsedNmv2);
                     if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                         nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                     }
@@ -50254,7 +50276,9 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                 }
                 // Populate in-memory cache and publish to disk cache strictly AFTER validation.
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
-                    nm_v2_msl_mem_cache().store(cacheDigest, metallib);
+                    nm_v2_msl_mem_cache().store(
+                        cacheDigest, metallib,
+                        [lib isKindOfClass:[NMV2Library class]] ? (NMV2Library *)lib : nil);
                 }
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                     const char *finalFs = cachePath.fileSystemRepresentation;
