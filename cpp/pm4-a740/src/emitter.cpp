@@ -6609,6 +6609,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         NmSysmemLrzState bin_lrz_result{};
                         if (use_hw_vsc) {
                             IbWriter bin_scratch(scratch_lim, std::move(tls_gmem_bin_batch));
+                            struct DebugBinning { DebugBinning() { t_debug_binning = true; } ~DebugBinning() { t_debug_binning = false; } } debug_binning;
                             NmEmitStatus bst = bin_scratch.ensure_budget(
                                 scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                                 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -12206,7 +12207,7 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
     return NM_EMIT_OK;
 }
 
-extern "C++" { namespace nm::pm4 { bool debug_listed(const char *name) { return feature_listed("NM_A740_DEBUG", name); } } }
+extern "C++" { namespace nm::pm4 { thread_local bool t_debug_binning = false; bool debug_listed(const char *name) { return feature_listed("NM_A740_DEBUG", name); } } }
 
 int nm_pm4_a740_feature_enabled(const char *feature) {
     if (feature_listed("NM_A740_DISABLE", feature)) return 0;

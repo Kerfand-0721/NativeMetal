@@ -41,6 +41,7 @@ void count_fast_sync_inv7(NmBarrierOrigin origin);
 } // namespace detail
 
 bool debug_listed(const char *name);   // NM_A740_DEBUG, names joined by '+'
+extern thread_local bool t_debug_binning;   // the draws of a binning pass are being recorded
 
 struct IbLimits {
     uint32_t max_dwords_per_ib = 16384;

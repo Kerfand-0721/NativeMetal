@@ -2456,6 +2456,9 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
     // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
     static const bool k_binfs = debug_listed("binfs");
+    if (debug_listed("vpsbin")) {
+        if ((st = writer.emit_reg32(VPC_PS_CNTL(A7XX, .numnonposvar = 0u, .primidloc = 255, .varying = false, .viewidloc = 255))) != NM_EMIT_OK) return st;
+    }
     if (!k_binfs) {
     st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
     if (st != NM_EMIT_OK) return st;
@@ -2506,6 +2509,10 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
+    if (debug_listed("binflush")) {
+        for (const auto ev : {CACHE_FLUSH7, CACHE_INVALIDATE7}) if ((st = emit_event_write7(writer, ev)) != NM_EMIT_OK) return st;
+        if ((st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0)) != NM_EMIT_OK) return st;
+    }
     // 3. Adreno 740 non-concurrent-binning: Mesa Turnip emit_vsc_overflow_test
     //    (tu_cmd_buffer.cc:2645-2675, 2814). Record per-pipe draw/prim stream overflow into
     //    vsc_bo + state_offset + 0x100/0x104 so the host driver can grow stream pitches cleanly.

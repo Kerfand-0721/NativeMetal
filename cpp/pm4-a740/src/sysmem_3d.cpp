@@ -2979,7 +2979,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     //    is never clobbered by a deferred SDS execution at draw time.
     if (emit_dynamic) {
         const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
-            {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
+            {debug_listed("nomode") ? sp_upd.reg : sp_mode.reg, static_cast<uint32_t>(debug_listed("nomode") ? sp_upd.value : sp_mode.value)},
             {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
             {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
             {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
@@ -3516,7 +3516,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         // 1. VS-only program config CRB (FS disabled, fs_state=0; zero SP_PS_CNTL_0 / SP_PS_BASE).
         // Emitted inline even with binning SDS so CP_LOAD_STATE6_GEOM sees the new VS constlen immediately.
         const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
-            {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
+            {debug_listed("nomode") ? sp_upd.reg : sp_mode.reg, static_cast<uint32_t>(debug_listed("nomode") ? sp_upd.value : sp_mode.value)},
             {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
             {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
             {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
@@ -4965,14 +4965,15 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
         .prim_type = pt,
         .source_select = DI_SRC_SEL_AUTO_INDEX,
-        .vis_cull = USE_VISIBILITY,
+        .vis_cull = !t_debug_binning && debug_listed("ignvis") ? IGNORE_VISIBILITY : USE_VISIBILITY,
     );
     const uint32_t pkt[3] = {
         static_cast<uint32_t>(d0.value),
         instance_count,
         vertex_count,
     };
-    static const bool k_wfi = debug_listed("wfidraw");
+    static const bool k_all = debug_listed("wfidraw"), k_bin = debug_listed("wfibin"), k_rend = debug_listed("wfirend");
+    const bool k_wfi = k_all || (t_debug_binning ? k_bin : k_rend);
     const NmEmitStatus dst = writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 3);
     return k_wfi && dst == NM_EMIT_OK ? writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0) : dst;
 }
@@ -5046,7 +5047,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
         .prim_type = pt,
         .source_select = DI_SRC_SEL_DMA,
-        .vis_cull = USE_VISIBILITY,
+        .vis_cull = !t_debug_binning && debug_listed("ignvis") ? IGNORE_VISIBILITY : USE_VISIBILITY,
         .index_size = is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT,
     );
     // Word 6 is MAX_INDICES (element count, NOT byte length; Mesa tu_cmd_buffer.cc:9085, #336 P0 #4).
@@ -5059,7 +5060,8 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
         static_cast<uint32_t>((idx_va >> 32) & 0xFFFFFFFFu),
         static_cast<uint32_t>(max_indices),
     };
-    static const bool k_wfi = debug_listed("wfidraw");
+    static const bool k_all = debug_listed("wfidraw"), k_bin = debug_listed("wfibin"), k_rend = debug_listed("wfirend");
+    const bool k_wfi = k_all || (t_debug_binning ? k_bin : k_rend);
     const NmEmitStatus dst = writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 7);
     return k_wfi && dst == NM_EMIT_OK ? writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0) : dst;
 }
