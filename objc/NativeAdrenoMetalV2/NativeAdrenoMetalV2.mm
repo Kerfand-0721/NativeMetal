@@ -7385,8 +7385,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         return NO;
     }
     populateBytes(viewInfo.cpu_ptr, allocBytes);
-    nm_v2_resource_mark_cpu_written(_dev, viewInfo.token_id, viewInfo.token_generation,
-                                    viewInfo.token_kind, viewInfo.token_flags);
+    nm_v2_resource_mark_cpu_written_range(_dev, viewInfo.token_id, viewInfo.token_generation,
+                                          viewInfo.token_kind, viewInfo.token_flags,
+                                          0ULL, allocBytes);
     _diagShaderSliceAllocs.fetch_add(1ULL, std::memory_order_relaxed);
     if (outSlab) *outSlab = chosen;
     if (outImmOffset) *outImmOffset = immOff;
@@ -7441,8 +7442,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         if (chosen) {
             // #912 P0-2: Mark CPU-written + Release barrier strictly BEFORE publishing into `_sdsDedup`
             // so no concurrent thread can observe & submit a dedup hit before cache visibility finishes!
-            nm_v2_resource_mark_cpu_written(_dev, chosen->_res.token_id, chosen->_res.token_generation,
-                                            chosen->_res.token_kind, chosen->_res.token_flags);
+            nm_v2_resource_mark_cpu_written_range(_dev, chosen->_res.token_id, chosen->_res.token_generation,
+                                                  chosen->_res.token_kind, chosen->_res.token_flags,
+                                                  sliceOff, alignedBytes);
             std::atomic_thread_fence(std::memory_order_release);
             const uint64_t va = chosen->_res.gpu_va + sliceOff;
             NMV2_LOCK_RAW(_smallBufLock) {
@@ -7532,8 +7534,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         if (closing) return NO;
         if (chosen) {
             // #912 P0-2: Publish to `_sdsDedup` strictly AFTER `mark_cpu_written` + Release fence!
-            nm_v2_resource_mark_cpu_written(_dev, chosen->_res.token_id, chosen->_res.token_generation,
-                                            chosen->_res.token_kind, chosen->_res.token_flags);
+            nm_v2_resource_mark_cpu_written_range(_dev, chosen->_res.token_id, chosen->_res.token_generation,
+                                                  chosen->_res.token_kind, chosen->_res.token_flags,
+                                                  sliceOff, alignedBytes);
             std::atomic_thread_fence(std::memory_order_release);
             const uint64_t va = chosen->_res.gpu_va + sliceOff;
             NMV2_LOCK_RAW(_smallBufLock) {
@@ -11455,20 +11458,26 @@ nmv2_ios_root_unlocked:
     if (!_tier2TexRetireQueue.empty()) {
         (void)nm_a740_pack_null_texture_descriptor(nullTex);
     }
+    uint64_t texMinOff = UINT64_MAX, texMaxEnd = 0ULL;
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
         _tier2TexRetireQueue.pop_front();
         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
-            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+            const uint64_t off = (uint64_t)s * 64ULL;
+            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + off, nullTex, 64u);
             texZeroed = YES;
+            if (off < texMinOff) texMinOff = off;
+            if (off + 64ULL > texMaxEnd) texMaxEnd = off + 64ULL;
             _tier2TexFreeSlots.push_back(s);
         }
     }
-    if (texZeroed) {
-        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
-                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    if (texZeroed && texMaxEnd > texMinOff) {
+        nm_v2_resource_mark_cpu_written_range(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                              _tier2TexHeap.token_kind, _tier2TexHeap.token_flags,
+                                              texMinOff, texMaxEnd - texMinOff);
     }
     BOOL smpZeroed = NO;
+    uint64_t smpMinOff = UINT64_MAX, smpMaxEnd = 0ULL;
     uint32_t nullSmp[16]{};
     if (!_tier2SmpRetireQueue.empty()) {
         const NmA740SamplerDescParams nullSmpParams{};
@@ -11478,14 +11487,18 @@ nmv2_ios_root_unlocked:
         const uint32_t s = _tier2SmpRetireQueue.front().second;
         _tier2SmpRetireQueue.pop_front();
         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
-            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
+            const uint64_t off = (uint64_t)s * 64ULL;
+            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + off, nullSmp, 64u);
             smpZeroed = YES;
+            if (off < smpMinOff) smpMinOff = off;
+            if (off + 64ULL > smpMaxEnd) smpMaxEnd = off + 64ULL;
             _tier2SmpFreeSlots.push_back(s);
         }
     }
-    if (smpZeroed) {
-        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
-                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+    if (smpZeroed && smpMaxEnd > smpMinOff) {
+        nm_v2_resource_mark_cpu_written_range(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                              _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags,
+                                              smpMinOff, smpMaxEnd - smpMinOff);
     }
 }
 - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
@@ -11507,8 +11520,9 @@ nmv2_ios_root_unlocked:
             return 0u;
         }
         memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
-        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
-                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+        nm_v2_resource_mark_cpu_written_range(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                              _tier2TexHeap.token_kind, _tier2TexHeap.token_flags,
+                                              (uint64_t)slot * 64ULL, 64ULL);
     }
     return slot;
 }
@@ -11531,8 +11545,9 @@ nmv2_ios_root_unlocked:
                 uint32_t nullTex[16]{};
                 (void)nm_a740_pack_null_texture_descriptor(nullTex);
                 memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
-                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
-                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+                nm_v2_resource_mark_cpu_written_range(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                                      _tier2TexHeap.token_kind, _tier2TexHeap.token_flags,
+                                                      (uint64_t)slot * 64ULL, 64ULL);
                 _tier2TexFreeSlots.push_back(slot);
             }
         }
@@ -11560,8 +11575,9 @@ nmv2_ios_root_unlocked:
             return 0u;
         }
         memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
-        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
-                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+        nm_v2_resource_mark_cpu_written_range(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                              _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags,
+                                              (uint64_t)slot * 64ULL, 64ULL);
     }
     return slot;
 }
@@ -11585,8 +11601,9 @@ nmv2_ios_root_unlocked:
                 const NmA740SamplerDescParams nullSmpParams{};
                 (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
                 memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
-                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
-                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+                nm_v2_resource_mark_cpu_written_range(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                                      _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags,
+                                                      (uint64_t)slot * 64ULL, 64ULL);
                 _tier2SmpFreeSlots.push_back(slot);
             }
         }
@@ -12611,6 +12628,10 @@ static void nm_v2_register_spi_protocols(void);
     uint64_t _bufShadowSrcSliceStride;
     uint64_t _bufShadowDstSliceStride;
     uint32_t _cachedA740Descriptor[16];
+    NmV2ResourceInfo _cachedA740SnapRes;
+    NmV2ResourceInfo _cachedA740SnapPlane1;
+    NMV2PhysRange _cachedA740SnapPhys;
+    uint64_t _cachedA740SnapGen;
     NMV2Lock _purgeLock;
     MTLPurgeableState _purgeableState;
     uint64_t _volatileSinceNs;
@@ -12621,8 +12642,8 @@ static void nm_v2_register_spi_protocols(void);
     BOOL _pinnedParentBuffer;
     BOOL _pinnedParentTexture;
     uint64_t _cachedA740DescGpuVa;
-    // 0 = empty, 1 = being published, 2 = ready. Readers acquire on 2; the one publisher releases
-    // after the descriptor words and VA are written, so no thread copies a half-written descriptor.
+    // 0 = empty, 1 = being published, 2 = immutable published snapshot (lock-free read safe),
+    // 3 = retired after purge/backing swap (never republished; pack locally under _purgeLock).
     std::atomic<uint8_t> _cachedA740DescState;
     uint32_t _tier2TexSlot;
     uint64_t _backingGen; // Guarded by _purgeLock; bumped on every backing swap/rollback.
@@ -12679,6 +12700,32 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
     if (!tex) return 1u;
     if (tex->_hwSampleCount != 0u) return tex->_hwSampleCount;
     return (tex->_desc && tex->_desc.sampleCount) ? (uint32_t)tex->_desc.sampleCount : 1u;
+}
+
+// Lock-free, zero-objc_msgSend fast-path for immutable published texture descriptors.
+// Once _cachedA740DescState transitions 0 -> 1 -> 2, the cached descriptor and snapshot
+// fields are never overwritten (any purge or UBWC promotion retires the state to 3).
+static inline BOOL nm_v2_tex_pack_desc_fast(__unsafe_unretained NMV2Texture *tex,
+                                            uint32_t outDwords[16],
+                                            NmV2ResourceInfo *outRes,
+                                            NmV2ResourceInfo *outPlane1Res,
+                                            NMV2PhysRange *outPhysRange,
+                                            uint64_t *outBackingGen) {
+#if !NM_V2_HOST_TEST
+    if (__builtin_expect(tex->_cachedA740DescState.load(std::memory_order_acquire) == 2u, 1)) {
+        memcpy(outDwords, tex->_cachedA740Descriptor, sizeof(tex->_cachedA740Descriptor));
+        if (outRes) *outRes = tex->_cachedA740SnapRes;
+        if (outPlane1Res) *outPlane1Res = tex->_cachedA740SnapPlane1;
+        if (outPhysRange) *outPhysRange = tex->_cachedA740SnapPhys;
+        if (outBackingGen) *outBackingGen = tex->_cachedA740SnapGen;
+        return YES;
+    }
+#endif
+    return [tex _packA740Descriptor:outDwords
+                             outRes:outRes
+                       outPlane1Res:outPlane1Res
+                       outPhysRange:outPhysRange
+                      outBackingGen:outBackingGen];
 }
 
 @interface NMV2Heap : NMV2Object <MTLHeap> {
@@ -17908,8 +17955,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
         _ownedPoolEpoch = 0ULL;
         _ownedPoolAllocBytes = 0ULL;
         oldSlot = __atomic_exchange_n(&_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
-        _cachedA740DescGpuVa = 0ULL;
-        _cachedA740DescState.store(0u, std::memory_order_release);
+        _cachedA740DescState.store(3u, std::memory_order_release);
         _backingGen += 1ULL;
         _backingPurged = YES;
         _purgeableState = MTLPurgeableStateEmpty;
@@ -17960,8 +18006,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
                 _ownedPoolAllocBytes = 0ULL;
             }
             oldSlot = __atomic_exchange_n(&_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
-            _cachedA740DescGpuVa = 0ULL;
-            _cachedA740DescState.store(0u, std::memory_order_release);
+            _cachedA740DescState.store(3u, std::memory_order_release);
             _backingGen += 1ULL;
             _backingPurged = YES;
             _purgeableState = MTLPurgeableStateEmpty;
@@ -18108,8 +18153,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
                                 }
                                 _backingPurged = NO;
                                 _purgeableState = MTLPurgeableStateNonVolatile;
-                                _cachedA740DescGpuVa = 0ULL;
-                                _cachedA740DescState.store(0u, std::memory_order_release);
+                                _cachedA740DescState.store(3u, std::memory_order_release);
                                 _backingGen += 1ULL;
                                 _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
                                 restored = YES;
@@ -19988,7 +20032,13 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                                                  std::memory_order_relaxed)) {
                     memcpy(_cachedA740Descriptor, localDesc, sizeof(localDesc));
                     _cachedA740DescGpuVa = snapGpuVa;
-                    _cachedA740DescState.store(2u, std::memory_order_release);
+                    _cachedA740SnapRes = snapRes;
+                    _cachedA740SnapPlane1 = snapPlane1;
+                    _cachedA740SnapPhys = snapPhys;
+                    _cachedA740SnapGen = snapGen;
+                    expected = 1u;
+                    _cachedA740DescState.compare_exchange_strong(expected, 2u, std::memory_order_release,
+                                                                 std::memory_order_relaxed);
                 }
             }
         }
@@ -28274,7 +28324,7 @@ static inline void nm_v2_swap_tex_to_ubwc_backing(NMV2Texture *tex,
         tex->_ubwcFlagPitch = 0u;
         tex->_ubwcFlagArrayPitch = 0u;
         tex->_backingGen += 1ULL;
-        tex->_cachedA740DescState.store(0u, std::memory_order_release);
+        tex->_cachedA740DescState.store(3u, std::memory_order_release);
         oldSlot = __atomic_exchange_n(&tex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
     }
     // Quarantine promoted old Tier-2 slot instead of freeing/zeroing immediately so any
@@ -38924,11 +38974,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             if (!tex) return YES;
             NMV2CsTexSnap &sn = _scratchCsTexSnaps[t];
             sn = {};
-            if (![tex _packA740Descriptor:sn.desc
-                                   outRes:&sn.res
-                             outPlane1Res:&sn.plane1
-                             outPhysRange:&sn.phys
-                            outBackingGen:&sn.backingGen]) {
+            if (!nm_v2_tex_pack_desc_fast(tex, sn.desc, &sn.res, &sn.plane1, &sn.phys, &sn.backingGen)) {
                 nm_v2_oslog_err("cs.packTexDesc FAIL slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
                                 t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.pixelFormat,
                                 (unsigned long)tex->_desc.textureType,
@@ -41786,11 +41832,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 NmV2ResourceInfo snapRes{};
                 NmV2ResourceInfo snapPlane1{};
                 NMV2PhysRange snapPhys{};
-                const BOOL packedOk = [tex _packA740Descriptor:dstDesc
-                                                        outRes:&snapRes
-                                                  outPlane1Res:&snapPlane1
-                                                  outPhysRange:&snapPhys
-                                                 outBackingGen:nullptr];
+                const BOOL packedOk = nm_v2_tex_pack_desc_fast(tex, dstDesc, &snapRes, &snapPlane1, &snapPhys, nullptr);
                 if (packedOk) {
                     markWritten(tdSlot);
                 } else {
