@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cstdio>
-namespace nm::pm4 { void debug_dump(const char *tag, const unsigned int *w, unsigned long n); }
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
@@ -12231,6 +12230,16 @@ const DebugWfi &debug_wfi() {
         return d;
     }();
     return *w;
+}
+const DebugTile &debug_tile() {
+    static const DebugTile *t = [] {
+        auto *d = new DebugTile{};
+        for (const char *p = std::getenv("NM_A740_TILE"); p && *p; p = std::strchr(p, ','), p = p ? p + 1 : p) {
+            d->any = true; d->act[p[0] == 'e'][std::strtoul(p + 2, nullptr, 10) & 0xFFu] = static_cast<uint8_t>(p[1]);
+        }
+        return d;
+    }();
+    return *t;
 }
 void debug_dump(const char *tag, const uint32_t *w, size_t n) {
     static const char *path = std::getenv("NM_A740_DUMP");

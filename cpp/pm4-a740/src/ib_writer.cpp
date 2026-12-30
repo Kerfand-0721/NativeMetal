@@ -898,6 +898,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
+    if (debug_stage_ != 0 && debug_step()) return NM_EMIT_OK;
     if (debug_body_ && debug_wfi().op[CP_CONTEXT_REG_BUNCH]) { debug_wait(); }
     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
                                       static_cast<uint16_t>(count * 2u));

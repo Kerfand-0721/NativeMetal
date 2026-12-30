@@ -46,6 +46,10 @@ extern thread_local bool t_debug_binning;   // the draws of a binning pass are b
 // NM_A740_WFI: comma list of r<hex reg> / o<hex pkt7 opcode>; a tiled draw body waits for idle before each of them.
 struct DebugWfi { bool any; std::array<uint8_t, 65536> reg; std::array<uint8_t, 256> op; uint8_t kind; };
 const DebugWfi &debug_wfi();
+// NM_A740_TILE: comma list of <b|e><w|s><n>; in the tile begin or end, wait before or leave out the n-th packet.
+struct DebugTile { bool any; std::array<uint8_t, 256> act[2]; };
+const DebugTile &debug_tile();
+void debug_dump(const char *tag, const uint32_t *w, size_t n);
 
 struct IbLimits {
     uint32_t max_dwords_per_ib = 16384;
@@ -376,6 +380,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_stage_ != 0, 0) && debug_step()) return NM_EMIT_OK;
         if (__builtin_expect(debug_body_, 0)) for (uint32_t i = 0u; i < count; ++i) if (debug_wfi().reg[(reg + i) & 0xFFFFu]) { debug_wait(); break; }
         const NmEmitStatus st = claim_ib1_words(1u + count);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
@@ -389,6 +394,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_stage_ != 0, 0) && debug_step()) return NM_EMIT_OK;
         if (__builtin_expect(debug_body_, 0) && debug_wfi().reg[reg.reg & 0xFFFFu]) debug_wait();
         const NmEmitStatus st = claim_ib1_words(2u);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
@@ -402,6 +408,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_stage_ != 0, 0) && debug_step()) return NM_EMIT_OK;
         if (__builtin_expect(debug_body_, 0) && debug_wfi().reg[reg_lo.reg & 0xFFFFu]) debug_wait();
         const uint64_t combined = value | reg_lo.value;
         const NmEmitStatus st = claim_ib1_words(3u);
@@ -417,6 +424,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_stage_ != 0, 0) && debug_step()) return NM_EMIT_OK;
         if (__builtin_expect(debug_body_, 0) && debug_wfi().op[opcode & 0xFFu]) debug_wait();
         // Guard (f): invalidate SYSMEM fast-chain state on any non-RM6_DIRECT_RENDER marker,
         // compute dispatch, blit, IB2 call, mode switch, or resolve event.
@@ -738,6 +746,16 @@ public:
     // Finalize current segment and move out completed SegmentedBatch.
     NmEmitStatus finish(SegmentedBatch &out);
 
+    struct DebugStage {
+        IbWriter &w; const char *tag; uint32_t from;
+        DebugStage(IbWriter &wr, char stage, const char *t) : w(wr), tag(t), from(wr.word_count()) { w.debug_stage_ = debug_tile().any ? stage : 0; w.debug_index_ = 0u; }
+        ~DebugStage() { w.debug_stage_ = 0; const uint32_t *p = w.direct_words_ ? w.direct_words_ : w.batch_.words.data(); debug_dump(tag, p + from, w.word_count() - from); }
+    };
+    bool debug_step() {
+        const uint8_t a = debug_tile().act[debug_stage_ == 'e'][debug_index_++ & 0xFFu];
+        if (a == 'w') debug_wait();
+        return a == 's';
+    }
     void set_debug_body(bool on) { debug_body_ = on && debug_wfi().any; }
     void debug_wait() {
         if (claim_ib1_words(1u) == NM_EMIT_OK) *alloc_words(1u) = pm4_pkt7_hdr(debug_wfi().kind, 0u);
@@ -745,6 +763,8 @@ public:
 
 private:
     bool debug_body_ = false;
+    char debug_stage_ = 0;
+    uint32_t debug_index_ = 0u;
     static constexpr uint32_t kPostBarrierReserveDwordsA740 = 24;
     static constexpr uint32_t kPostBarrierReserveDwordsA750 = 32;
     uint32_t post_barrier_reserve_dwords() const {

@@ -2667,6 +2667,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   bool emit_a2d_scissor,
                                   NmGmemTileCondSkip *partial_cond_skip) {
     BarrierOriginScope origin(writer, NmBarrierOrigin::GmemPass);
+    IbWriter::DebugStage debug_stage(writer, 'b', "tbegin");
     GmemResolveRects rects{};
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
@@ -3272,6 +3273,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
     // a clipped pass loaded only the clip, so it cannot resolve.
     if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    IbWriter::DebugStage debug_stage(writer, 'e', "tend");
     GmemResolveRects rects{};
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
