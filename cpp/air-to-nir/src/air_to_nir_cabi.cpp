@@ -77,13 +77,13 @@ constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v40-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v40-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v40-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v40-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -2487,7 +2487,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
 
     if (!entry) {
-        if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
+        const bool ok_bc = !target_fn.empty()
+            ? nm::air::parse_air_bitcode_for_entry(bc_ptr, bc_size, target_fn, mod, err)
+            : nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err);
+        if (!ok_bc) {
             out_shader->error_detail_utf8 = dup_string(err);
             return NM_AIR_ERR_INVALID_BITCODE;
         }
@@ -2580,7 +2583,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 
                 auto smod = std::make_shared<nm::air::AirModule>();
                 std::string serr;
-                if (!nm::air::parse_air_bitcode(sfe->bitcode_ptr, sfe->bitcode_size, *smod, serr) ||
+                if (!nm::air::parse_air_bitcode_for_entry(sfe->bitcode_ptr, sfe->bitcode_size, sfe->name, *smod, serr) ||
                     !nm::air::parse_air_metadata(*smod, serr)) {
                     fail_st = NM_AIR_ERR_INVALID_BITCODE;
                     fail_msg = "failed parsing sibling AIR bitcode for '" + sfe->name + "': " + serr;

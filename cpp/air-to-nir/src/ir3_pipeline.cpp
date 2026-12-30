@@ -23,6 +23,9 @@ extern "C" {
  * compiles and links cleanly against stock pinned Mesa as well as patched trees.
  * Return type of ir3_nir_cap_icache_loop_unroll matches Mesa ir3_nir.h (`bool`). */
 __attribute__((weak)) void ir3_sched_set_tight_sy_cap(int cap) { (void)cap; }
+__attribute__((weak)) int ir3_sched_get_tight_sy_cap(void) { return -1; }
+__attribute__((weak)) void ir3_shader_set_skip_binning(bool skip) { (void)skip; }
+__attribute__((weak)) void ir3_shader_set_single_variant(bool single) { (void)single; }
 __attribute__((weak)) bool ir3_nir_cap_icache_loop_unroll(nir_shader *nir) {
     (void)nir;
     return false;
@@ -150,7 +153,7 @@ void mark_readonly_global_loads(nir_shader *nir) {
     if (!s_enable) return;
     static const bool s_per_slot = []() {
         const char *e = std::getenv("NM_AIR_RO_GLOBAL_PER_SLOT");
-        return e && e[0] == '1';
+        return !e || !e[0] || e[0] != '0';
     }();
 
     bool has_global_write = false;
@@ -3646,7 +3649,8 @@ bool cf_list_has_only_simple_alu_or_const(nir_block *blk) {
 
 bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                               bool &out_break_in_then, bool &out_bottom_tested,
-                              bool ro_only, unsigned max_inner_ifs, unsigned max_loads) {
+                              bool ro_only, unsigned max_inner_ifs, unsigned max_loads,
+                              bool allow_pure_alu = false) {
     out_exit_if = nullptr;
     out_break_in_then = false;
     out_bottom_tested = false;
@@ -3747,7 +3751,7 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
 
     if (!inspect(&loop->body, true)) return false;
     const unsigned max_instr = ro_only ? 36u : 48u;
-    if (top_exits.size() != 1 || load_cnt == 0u || load_cnt > max_loads ||
+    if (top_exits.size() != 1 || (!allow_pure_alu && load_cnt == 0u) || load_cnt > max_loads ||
         instr_cnt < 3u || instr_cnt > max_instr) return false;
     out_exit_if = top_exits[0];
 
@@ -3804,15 +3808,21 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
         return !e || !e[0] || e[0] != '0';
     }();
     if ((!s_enable_all && !s_enable_ro && !s_enable_ro_noif) || !nir ||
-        nir->info.stage != MESA_SHADER_COMPUTE) {
+        (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_FRAGMENT)) {
         return false;
     }
+    const bool is_frag_stage = (nir->info.stage == MESA_SHADER_FRAGMENT);
     const bool ro_only = !s_enable_all;
     const unsigned max_inner_ifs = s_enable_all ? 8u : (s_enable_ro ? s_max_inner_ifs : 0u);
     const bool gate_ro_noif = (ro_only && !s_enable_ro && !s_allow_strided);
     const unsigned max_loads = s_enable_all ? 32u : (gate_ro_noif ? std::max(s_contig_max_loads, s_allow_ro_tex ? 3u : 2u) : 2u);
 
-    auto loop_eligible_for_ro_noif_unroll = [&](nir_loop *loop, nir_phi_instr *iv_phi) -> bool {
+    auto loop_eligible_for_ro_noif_unroll = [&](nir_loop *loop, nir_phi_instr *iv_phi,
+                                                bool &out_pure_alu, unsigned &out_sfu_ops,
+                                                unsigned &out_nonconst_ops) -> bool {
+        out_pure_alu = false;
+        out_sfu_ops = 0u;
+        out_nonconst_ops = 0u;
         nir_block *header_blk = nir_loop_first_block(loop);
         auto is_header_iv_phi = [&](nir_def *d) -> bool {
             if (!d) return false;
@@ -3885,6 +3895,21 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 if (node->type != nir_cf_node_block) continue;
                 nir_block *blk = nir_cf_node_as_block(node);
                 nir_foreach_instr (ins, blk) {
+                    if (ins->type != nir_instr_type_phi &&
+                        ins->type != nir_instr_type_load_const &&
+                        ins->type != nir_instr_type_undef) {
+                        ++out_nonconst_ops;
+                    }
+                    if (ins->type == nir_instr_type_alu) {
+                        const nir_alu_instr *alu = nir_instr_as_alu(ins);
+                        const nir_op op = alu->op;
+                        if (op == nir_op_fsin || op == nir_op_fcos ||
+                            op == nir_op_fexp2 || op == nir_op_flog2 ||
+                            op == nir_op_fsqrt || op == nir_op_frsq ||
+                            op == nir_op_frcp || op == nir_op_fpow) {
+                            out_sfu_ops += alu->def.num_components;
+                        }
+                    }
                     if (ins->type == nir_instr_type_tex) {
                         if (!s_allow_ro_tex) {
                             bad = true;
@@ -3928,7 +3953,15 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             }
         };
         scan(&loop->body);
-        return !bad && has_buf_load;
+        if (bad) return false;
+        if (has_buf_load) return !is_frag_stage;
+        // Allow pure-ALU loops (compute & fragment) with small body (<= 40 non-const instrs)
+        // when trip count is a compile-time constant >= 16 (checked below).
+        if (out_nonconst_ops >= 4u && out_nonconst_ops <= 40u) {
+            out_pure_alu = true;
+            return true;
+        }
+        return false;
     };
 
     bool any_progress = false;
@@ -3960,7 +3993,8 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             bool break_in_then = false;
             bool bottom_tested = false;
             if (!check_unroll_loop_safety(loop, exit_if, break_in_then, bottom_tested,
-                                          ro_only, max_inner_ifs, max_loads)) continue;
+                                          ro_only, max_inner_ifs, max_loads,
+                                          /*allow_pure_alu=*/gate_ro_noif)) continue;
 
             nir_def *cond_def = exit_if->condition.ssa;
             bool has_inot = false;
@@ -3985,7 +4019,15 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             const bool break_when_true = (break_in_then != has_inot);
             nir_def *lhs = cmp_alu->src[0].src.ssa;
             nir_def *rhs = cmp_alu->src[1].src.ssa;
-            if (!def_strictly_dominates_block(rhs, pre_blk)) continue;
+            auto is_const_or_dom = [&](nir_def *d) -> bool {
+                return d && (nir_def_instr(d)->type == nir_instr_type_load_const ||
+                             def_strictly_dominates_block(d, pre_blk));
+            };
+            if ((cmp_op == nir_op_ieq || cmp_op == nir_op_ine) &&
+                !is_const_or_dom(rhs) && is_const_or_dom(lhs)) {
+                std::swap(lhs, rhs);
+            }
+            if (!is_const_or_dom(rhs)) continue;
 
             nir_phi_instr *matched_phi = nullptr;
             nir_def *init_def = nullptr;
@@ -4001,7 +4043,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                     else if (is_block_in_loop(ps->pred, loop)) back_src = ps;
                 }
                 if (!init_src || !back_src || !init_src->src.ssa || !back_src->src.ssa) continue;
-                if (!def_strictly_dominates_block(init_src->src.ssa, pre_blk)) continue;
+                if (!is_const_or_dom(init_src->src.ssa)) continue;
                 nir_instr *bins = nir_def_instr(back_src->src.ssa);
                 if (!bins || bins->type != nir_instr_type_alu) continue;
                 nir_alu_instr *balu = nir_instr_as_alu(bins);
@@ -4035,10 +4077,44 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 break;
             }
             if (!matched_phi) continue;
-            if (gate_ro_noif && !loop_eligible_for_ro_noif_unroll(loop, matched_phi)) continue;
+            bool is_pure_alu_loop = false;
+            unsigned pure_alu_sfu_ops = 0u;
+            unsigned pure_alu_nonconst_ops = 0u;
+            if (gate_ro_noif && !loop_eligible_for_ro_noif_unroll(loop, matched_phi,
+                                                                  is_pure_alu_loop,
+                                                                  pure_alu_sfu_ops,
+                                                                  pure_alu_nonconst_ops)) continue;
+
+            // Check if trip count is a known compile-time constant (enables zero-tail unroll
+            // for bottom-tested post-increment ieq/ine loops and gates pure-ALU unrolling).
+            bool has_const_trips = false;
+            uint32_t const_trips_val = 0u;
+            if (nir_def_instr(init_def) && nir_def_instr(init_def)->type == nir_instr_type_load_const &&
+                nir_def_instr(rhs) && nir_def_instr(rhs)->type == nir_instr_type_load_const) {
+                const uint32_t init_u = nir_instr_as_load_const(nir_def_instr(init_def))->value[0].u32;
+                const uint32_t rhs_u = nir_instr_as_load_const(nir_def_instr(rhs))->value[0].u32;
+                if (rhs_u > init_u && ((rhs_u - init_u) % step_val) == 0u) {
+                    const uint32_t t = (rhs_u - init_u) / step_val;
+                    if (t >= 16u && t <= 4096u) {
+                        has_const_trips = true;
+                        const_trips_val = t;
+                    }
+                }
+            }
+            if (is_pure_alu_loop && !has_const_trips) continue;
 
             uint32_t unroll_k = 4u;
-            if (gate_ro_noif) {
+            if (is_pure_alu_loop) {
+                // 4x unroll for pure FMA/ALU compute loops; 2x when SFU ops or fragment stage
+                // to overlap SFU latency without inflating register pressure, I-cache, or PSO compile time.
+                if (is_frag_stage && (pure_alu_nonconst_ops > 28u || pure_alu_sfu_ops > 3u)) {
+                    continue;
+                }
+                if (pure_alu_sfu_ops > 0u || is_frag_stage || (const_trips_val & 3u) != 0u) {
+                    if ((const_trips_val & 1u) != 0u) continue;
+                    unroll_k = 2u;
+                }
+            } else if (gate_ro_noif) {
                 static const uint32_t s_wide_factor = []() -> uint32_t {
                     const char *e = std::getenv("NM_AIR_UNROLL_RO_WIDE_FACTOR");
                     if (e && e[0] == '4') return 4u;
@@ -4081,6 +4157,14 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             // Build dynamic trip count in pre_blk with 64-bit overflow guard when step_val > 1
             // and reject ieq/ine on bottom-tested post-increment loops (wraparound hazard).
             b.cursor = nir_after_block_before_jump(pre_blk);
+            if (nir_def_instr(rhs)->type == nir_instr_type_load_const &&
+                !def_strictly_dominates_block(rhs, pre_blk)) {
+                rhs = nir_imm_int(&b, static_cast<int>(nir_instr_as_load_const(nir_def_instr(rhs))->value[0].u32));
+            }
+            if (nir_def_instr(init_def)->type == nir_instr_type_load_const &&
+                !def_strictly_dominates_block(init_def, pre_blk)) {
+                init_def = nir_imm_int(&b, static_cast<int>(nir_instr_as_load_const(nir_def_instr(init_def))->value[0].u32));
+            }
             auto ceil_div_pow2_step = [&](nir_def *span32) -> nir_def * {
                 if (step_shift == 0u) return span32;
                 nir_def *num64 = nir_iadd_imm(&b, nir_u2u64(&b, span32), static_cast<int64_t>(step_val - 1u));
@@ -4088,8 +4172,12 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             };
             nir_def *trips = nullptr;
             if (bottom_tested && !cmp_pre_inc) {
-                if ((cmp_op == nir_op_ult && !break_when_true) ||
-                    (cmp_op == nir_op_uge && break_when_true)) {
+                if (has_const_trips &&
+                    ((cmp_op == nir_op_ieq && break_when_true) ||
+                     (cmp_op == nir_op_ine && !break_when_true))) {
+                    trips = nir_imm_int(&b, static_cast<int>(const_trips_val));
+                } else if ((cmp_op == nir_op_ult && !break_when_true) ||
+                           (cmp_op == nir_op_uge && break_when_true)) {
                     nir_def *more = nir_ult(&b, init_def, rhs);
                     nir_def *diff = nir_iadd_imm(&b, nir_isub(&b, rhs, init_def), -1);
                     nir_def *extra = (step_shift > 0u) ? nir_ushr_imm(&b, diff, step_shift) : diff;
@@ -4175,6 +4263,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             nir_store_reg(&b, rem_quads, q_reg);
             nir_if *qguard = nir_push_if(&b, nir_ine_imm(&b, rem_quads, 0));
             nir_loop *fast_loop = nir_push_loop(&b);
+            fast_loop->control = nir_loop_control_dont_unroll;
             for (int k = 0; k < static_cast<int>(unroll_k); ++k) {
                 struct hash_table *remap = _mesa_pointer_hash_table_create(nullptr);
                 nir_cf_list_clone_and_reinsert(&lp_header, &fast_loop->cf_node,
@@ -5779,6 +5868,10 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
     return changed;
 }
 
+bool shader_has_loop(const nir_shader *nir);
+bool opt_fold_packed_int8_dot4(nir_shader *nir);
+bool shader_has_any_if(const nir_shader *nir);
+
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write = false,
                              uint32_t chip_id = 0u,
@@ -5786,17 +5879,26 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     nir_lower_continue_constructs(nir);
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
-    nir_lower_global_vars_to_local(nir);
-    nir_opt_deref(nir);
-    nir_opt_find_array_copies(nir);
-    nir_opt_copy_prop_vars(nir);
-    nir_opt_dead_write_vars(nir);
-    nir_split_var_copies(nir);
-    nir_lower_var_copies(nir);
-    nir_opt_copy_prop_vars(nir);
-    nir_opt_combine_stores(nir, nir_var_all);
-    nir_lower_vars_to_ssa(nir);
-    nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    auto has_any_vars = [](const nir_shader *s) -> bool {
+        if (!exec_list_is_empty(&s->variables)) return true;
+        nir_foreach_function_impl (impl, s) {
+            if (!exec_list_is_empty(&impl->locals)) return true;
+        }
+        return false;
+    };
+    if (has_any_vars(nir)) {
+        nir_lower_global_vars_to_local(nir);
+        nir_opt_deref(nir);
+        nir_opt_find_array_copies(nir);
+        nir_opt_copy_prop_vars(nir);
+        nir_opt_dead_write_vars(nir);
+        nir_split_var_copies(nir);
+        nir_lower_var_copies(nir);
+        nir_opt_copy_prop_vars(nir);
+        nir_opt_combine_stores(nir, nir_var_all);
+        nir_lower_vars_to_ssa(nir);
+        nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    }
 
     if (has_imageblock_write && nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_opt_copy_prop(nir);
@@ -5961,45 +6063,64 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     // because nir_opt_loop_unroll unrolls at most one sibling loop per block per call, so shaders
     // with 10-16 sequential/nested small loops (e.g. ButterflySLM_FFT_CS) previously ran out at 8!
     const int max_opt_iters = sDisableTogglePhiLoop ? 8 : 32;
+    nir_opt_copy_prop(nir);
+    nir_opt_constant_folding(nir);
+    if (!legacy_v34_mode()) {
+        opt_fold_packed_int8_dot4(nir);
+    }
     nir_opt_idiv_const(nir, 32);
     for (int iter = 0; iter < max_opt_iters; ++iter) {
-        mark_loop_cache_update_ifs_dont_flatten(nir);
+        const bool has_loops = shader_has_loop(nir);
+        const bool has_ifs = has_loops || shader_has_any_if(nir);
+        if (has_loops) {
+            mark_loop_cache_update_ifs_dont_flatten(nir);
+        }
         bool progress = false;
-        progress |= nir_opt_idiv_const(nir, 32);
-        if (!sDisableTogglePhiLoop) {
+        if (iter > 0) {
+            progress |= nir_opt_idiv_const(nir, 32);
+        }
+        if (has_loops && !sDisableTogglePhiLoop) {
             progress |= canonicalize_toggle_phi_loops(nir);
         }
         progress |= nir_opt_copy_prop(nir);
         progress |= nir_opt_constant_folding(nir);
         progress |= nir_opt_algebraic(nir);
-        progress |= nir_opt_peephole_select(nir, &peephole_opts);
+        if (has_ifs) {
+            progress |= nir_opt_peephole_select(nir, &peephole_opts);
+        }
         progress |= nir_opt_intrinsics(nir);
         progress |= nir_opt_shrink_vectors(nir, false);
         progress |= nir_opt_dce(nir);
         progress |= nir_opt_cse(nir);
-        progress |= nir_opt_dead_cf(nir);
-        progress |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
-        if (nir_opt_loop(nir)) {
-            progress = true;
-            nir_opt_copy_prop(nir);
-            nir_opt_dce(nir);
+        if (has_ifs) {
+            progress |= nir_opt_dead_cf(nir);
+            progress |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
         }
-        ir3_nir_cap_icache_loop_unroll(nir);
-        if (nir_opt_loop_unroll(nir)) {
-            progress = true;
-            nir_opt_constant_folding(nir);
-            nir_opt_deref(nir);
-            nir_opt_copy_prop_vars(nir);
-            nir_opt_dead_write_vars(nir);
-            nir_split_var_copies(nir);
-            nir_lower_var_copies(nir);
-            nir_opt_combine_stores(nir, nir_var_function_temp);
-            nir_lower_vars_to_ssa(nir);
-            nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
-            const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
-                nir->info.stage == MESA_SHADER_COMPUTE, false);
-            if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "post-unroll", budget_err)) {
-                return false;
+        if (has_loops) {
+            if (nir_opt_loop(nir)) {
+                progress = true;
+                nir_opt_copy_prop(nir);
+                nir_opt_dce(nir);
+            }
+            ir3_nir_cap_icache_loop_unroll(nir);
+            if (nir_opt_loop_unroll(nir)) {
+                progress = true;
+                nir_opt_constant_folding(nir);
+                if (has_any_vars(nir)) {
+                    nir_opt_deref(nir);
+                    nir_opt_copy_prop_vars(nir);
+                    nir_opt_dead_write_vars(nir);
+                    nir_split_var_copies(nir);
+                    nir_lower_var_copies(nir);
+                    nir_opt_combine_stores(nir, nir_var_function_temp);
+                    nir_lower_vars_to_ssa(nir);
+                    nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+                }
+                const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
+                    nir->info.stage == MESA_SHADER_COMPUTE, false);
+                if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "post-unroll", budget_err)) {
+                    return false;
+                }
             }
         }
         progress |= nir_opt_remove_phis(nir);
@@ -11153,6 +11274,1272 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
     return any_progress;
 }
 
+bool shader_has_any_if(const nir_shader *nir) {
+    if (!nir) return false;
+    bool found = false;
+    std::function<void(const struct exec_list *)> scan = [&](const struct exec_list *lst) {
+        if (found) return;
+        foreach_list_typed (nir_cf_node, node, node, lst) {
+            if (node->type == nir_cf_node_if) { found = true; return; }
+            if (node->type == nir_cf_node_loop) {
+                scan(&nir_cf_node_as_loop(node)->body);
+            }
+        }
+    };
+    nir_foreach_function_impl (impl, nir) {
+        scan(&impl->body);
+        if (found) return true;
+    }
+    return false;
+}
+
+bool shader_has_load_global(const nir_shader *nir) {
+    if (!nir) return false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (blk, impl) {
+            nir_foreach_instr (ins, blk) {
+                if (ins->type == nir_instr_type_intrinsic) {
+                    const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
+                    if (op == nir_intrinsic_load_global || op == nir_intrinsic_store_global) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+uint32_t shader_count_sy_producers(const nir_shader *nir) {
+    if (!nir) return 0u;
+    uint32_t cnt = 0u;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (blk, impl) {
+            nir_foreach_instr (ins, blk) {
+                if (ins->type == nir_instr_type_tex) {
+                    ++cnt;
+                } else if (ins->type == nir_instr_type_intrinsic) {
+                    switch (nir_instr_as_intrinsic(ins)->intrinsic) {
+                        case nir_intrinsic_load_ssbo:
+                        case nir_intrinsic_load_global:
+                        case nir_intrinsic_load_global_ir3:
+                        case nir_intrinsic_image_load:
+                        case nir_intrinsic_bindless_image_load:
+                        case nir_intrinsic_load_ubo:
+                        case nir_intrinsic_load_ubo_vec4:
+                            ++cnt;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+        }
+    }
+    return cnt;
+}
+
+// Recognize portable packed 4xINT8 signed dot product:
+//   sum_{k=0..3} sxt8(a, k) * sxt8(b, k)
+// where sxt8(x, k) is `ishr(ishl(x, 24 - 8*k), 24)` (or `ishr(x, 24)` for k=3) or `ibfe(x, 8*k, 8)`,
+// and lower bit-exact to Adreno 740 native single-cycle `dp4acc` (`nir_op_sudot_4x8_iadd`):
+//   sdot4(a, b) + acc == sudot_4x8_iadd(a, b ^ 0x80808080, acc) - (sudot_4x8_iadd(a, 0x01010101, 0) << 7).
+// Exact for ALL 2^64 inputs with zero intermediate overflow (max |sum| <= 130,560 << 2^31).
+bool opt_fold_packed_int8_dot4(nir_shader *nir) {
+    static const bool s_disable = []() {
+        const char *e = std::getenv("NM_AIR_NO_DP4ACC_FOLD");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disable || !nir || !nir->options || !nir->options->has_sudot_4x8) return false;
+
+    auto extract_s8_lane = [](nir_def *d, nir_def *&out_word, uint32_t &out_lane) -> bool {
+        if (!d || d->bit_size != 32u || d->num_components != 1u) return false;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins || ins->type != nir_instr_type_alu) return false;
+        nir_alu_instr *a = nir_instr_as_alu(ins);
+        if (a->op == nir_op_ibitfield_extract &&
+            nir_src_is_const(a->src[1].src) && nir_src_is_const(a->src[2].src)) {
+            const uint32_t off = nir_src_as_uint(a->src[1].src);
+            const uint32_t bits = nir_src_as_uint(a->src[2].src);
+            if (bits == 8u && (off == 0u || off == 8u || off == 16u || off == 24u) &&
+                a->src[0].swizzle[0] == 0u && a->src[0].src.ssa->bit_size == 32u) {
+                out_word = a->src[0].src.ssa;
+                out_lane = off / 8u;
+                return true;
+            }
+        }
+        if (a->op == nir_op_ishr && a->src[0].swizzle[0] == 0u &&
+            nir_src_is_const(a->src[1].src) && nir_src_as_uint(a->src[1].src) == 24u) {
+            nir_def *s0 = a->src[0].src.ssa;
+            if (!s0 || s0->bit_size != 32u) return false;
+            nir_instr *s0i = nir_def_instr(s0);
+            if (s0i && s0i->type == nir_instr_type_alu) {
+                nir_alu_instr *sa = nir_instr_as_alu(s0i);
+                if (sa->op == nir_op_ishl && sa->src[0].swizzle[0] == 0u &&
+                    sa->src[0].src.ssa->bit_size == 32u && nir_src_is_const(sa->src[1].src)) {
+                    const uint32_t sh = nir_src_as_uint(sa->src[1].src);
+                    if (sh == 24u) { out_word = sa->src[0].src.ssa; out_lane = 0u; return true; }
+                    if (sh == 16u) { out_word = sa->src[0].src.ssa; out_lane = 1u; return true; }
+                    if (sh == 8u)  { out_word = sa->src[0].src.ssa; out_lane = 2u; return true; }
+                }
+            }
+            out_word = s0;
+            out_lane = 3u;
+            return true;
+        }
+        return false;
+    };
+
+    auto def_loop_depth = [](nir_def *d) -> uint32_t {
+        nir_instr *ins = d ? nir_def_instr(d) : nullptr;
+        uint32_t depth = 0u;
+        for (const nir_cf_node *cf = (ins && ins->block) ? &ins->block->cf_node : nullptr; cf; cf = cf->parent) {
+            if (cf->type == nir_cf_node_loop) ++depth;
+        }
+        return depth;
+    };
+
+    bool any_progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool impl_progress = false;
+        nir_foreach_block (blk, impl) {
+            nir_foreach_instr_safe (instr, blk) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *root = nir_instr_as_alu(instr);
+                if (root->op != nir_op_iadd || root->def.bit_size != 32u ||
+                    root->def.num_components != 1u) {
+                    continue;
+                }
+                // Only process the root of an iadd tree in this block (don't match subtrees before root).
+                bool used_by_same_blk_iadd = false;
+                nir_foreach_use (u, &root->def) {
+                    nir_instr *ui = nir_src_use_instr(u);
+                    if (ui && ui->block == blk && ui->type == nir_instr_type_alu &&
+                        nir_instr_as_alu(ui)->op == nir_op_iadd &&
+                        nir_instr_as_alu(ui)->def.num_components == 1u &&
+                        nir_instr_as_alu(ui)->def.bit_size == 32u) {
+                        used_by_same_blk_iadd = true;
+                        break;
+                    }
+                }
+                if (used_by_same_blk_iadd) continue;
+
+                // Flatten iadd tree inside this block into leaves.
+                std::vector<nir_def *> leaves;
+                std::vector<nir_def *> work{&root->def};
+                while (!work.empty() && leaves.size() < 48u) {
+                    nir_def *cur = work.back();
+                    work.pop_back();
+                    nir_instr *ci = nir_def_instr(cur);
+                    if (ci && ci->block == blk && ci->type == nir_instr_type_alu) {
+                        nir_alu_instr *ca = nir_instr_as_alu(ci);
+                        if (ca->op == nir_op_iadd && ca->def.num_components == 1u &&
+                            ca->def.bit_size == 32u &&
+                            ca->src[0].swizzle[0] == 0u && ca->src[1].swizzle[0] == 0u &&
+                            (cur == &root->def || list_is_singular(&cur->uses))) {
+                            work.push_back(ca->src[1].src.ssa);
+                            work.push_back(ca->src[0].src.ssa);
+                            continue;
+                        }
+                    }
+                    leaves.push_back(cur);
+                }
+                if (leaves.size() < 4u) continue;
+
+                struct ProdLeaf {
+                    size_t leaf_idx;
+                    nir_def *w0;
+                    nir_def *w1;
+                    uint32_t lane;
+                    bool is_factored; // true if leaf is imul(s8(w, k), iadd(s8(x, k), s8(y, k)))
+                    nir_def *partner_w0;
+                    nir_def *partner_w1;
+                };
+                std::vector<ProdLeaf> prods;
+                for (size_t li = 0; li < leaves.size(); ++li) {
+                    nir_instr *li_ins = nir_def_instr(leaves[li]);
+                    if (!li_ins || li_ins->type != nir_instr_type_alu) continue;
+                    nir_alu_instr *ma = nir_instr_as_alu(li_ins);
+                    if ((ma->op != nir_op_imul && ma->op != nir_op_imul24) ||
+                        ma->def.bit_size != 32u || ma->def.num_components != 1u ||
+                        ma->src[0].swizzle[0] != 0u || ma->src[1].swizzle[0] != 0u) {
+                        continue;
+                    }
+                    nir_def *s0 = ma->src[0].src.ssa;
+                    nir_def *s1 = ma->src[1].src.ssa;
+                    nir_def *wa = nullptr, *wb = nullptr;
+                    uint32_t la = 0u, lb = 0u;
+                    if (extract_s8_lane(s0, wa, la) && extract_s8_lane(s1, wb, lb) && la == lb) {
+                        if (wa > wb) std::swap(wa, wb);
+                        prods.push_back({li, wa, wb, la, false, nullptr, nullptr});
+                        continue;
+                    }
+                    // Also recognize Apple Clang factored distributive dot4 pairs:
+                    //   imul(s8(W, k), iadd(s8(X, k), s8(Y, k))) -> dot4(W, X) + dot4(W, Y)
+                    auto try_factored = [&](nir_def *single, nir_def *sum_arg) -> bool {
+                        nir_def *w = nullptr;
+                        uint32_t lw = 0u;
+                        if (!extract_s8_lane(single, w, lw)) return false;
+                        nir_instr *si = sum_arg ? nir_def_instr(sum_arg) : nullptr;
+                        if (!si || si->type != nir_instr_type_alu) return false;
+                        nir_alu_instr *sa = nir_instr_as_alu(si);
+                        if (sa->op != nir_op_iadd || sa->def.bit_size != 32u ||
+                            sa->def.num_components != 1u ||
+                            sa->src[0].swizzle[0] != 0u || sa->src[1].swizzle[0] != 0u) {
+                            return false;
+                        }
+                        nir_def *wx = nullptr, *wy = nullptr;
+                        uint32_t lx = 0u, ly = 0u;
+                        if (!extract_s8_lane(sa->src[0].src.ssa, wx, lx) ||
+                            !extract_s8_lane(sa->src[1].src.ssa, wy, ly) ||
+                            lx != lw || ly != lw) {
+                            return false;
+                        }
+                        nir_def *a0 = w, *b0 = wx;
+                        if (a0 > b0) std::swap(a0, b0);
+                        nir_def *a1 = w, *b1 = wy;
+                        if (a1 > b1) std::swap(a1, b1);
+                        if (a0 > a1 || (a0 == a1 && b0 > b1)) {
+                            std::swap(a0, a1);
+                            std::swap(b0, b1);
+                        }
+                        prods.push_back({li, a0, b0, lw, true, a1, b1});
+                        return true;
+                    };
+                    if (!try_factored(s0, s1)) {
+                        (void)try_factored(s1, s0);
+                    }
+                }
+                if (prods.size() < 4u) continue;
+
+                // Group products by (w0, w1) (and partner pair for factored leaves) to find
+                // complete 4-lane dot4 sets.
+                std::vector<uint8_t> consumed(leaves.size(), 0u);
+                std::vector<std::pair<nir_def *, nir_def *>> matched_dots;
+                for (size_t i = 0; i < prods.size(); ++i) {
+                    if (consumed[prods[i].leaf_idx]) continue;
+                    size_t lane_leaf[4] = {SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+                    for (size_t j = i; j < prods.size(); ++j) {
+                        if (consumed[prods[j].leaf_idx]) continue;
+                        if (prods[j].is_factored == prods[i].is_factored &&
+                            prods[j].w0 == prods[i].w0 && prods[j].w1 == prods[i].w1 &&
+                            prods[j].partner_w0 == prods[i].partner_w0 &&
+                            prods[j].partner_w1 == prods[i].partner_w1 &&
+                            lane_leaf[prods[j].lane] == SIZE_MAX) {
+                            lane_leaf[prods[j].lane] = prods[j].leaf_idx;
+                        }
+                    }
+                    if (lane_leaf[0] != SIZE_MAX && lane_leaf[1] != SIZE_MAX &&
+                        lane_leaf[2] != SIZE_MAX && lane_leaf[3] != SIZE_MAX) {
+                        for (int k = 0; k < 4; ++k) consumed[lane_leaf[k]] = 1u;
+                        matched_dots.push_back({prods[i].w0, prods[i].w1});
+                        if (prods[i].is_factored) {
+                            matched_dots.push_back({prods[i].partner_w0, prods[i].partner_w1});
+                        }
+                    }
+                }
+                if (matched_dots.empty()) continue;
+
+                b.cursor = nir_before_instr(&root->instr);
+                nir_def *acc = nullptr;
+                for (size_t li = 0; li < leaves.size(); ++li) {
+                    if (consumed[li]) continue;
+                    acc = acc ? nir_iadd(&b, acc, leaves[li]) : leaves[li];
+                }
+                nir_def *imm_ones = nir_imm_int(&b, 0x01010101);
+                nir_def *imm_zero = nir_imm_int(&b, 0);
+                // Count how often each operand appears so shared/more-invariant operands become
+                // the signed LHS (allowing CSE + LICM to share/hoist the bias sum!).
+                std::unordered_map<nir_def *, uint32_t> freq;
+                for (auto &[wa, wb] : matched_dots) {
+                    freq[wa]++;
+                    freq[wb]++;
+                }
+                std::unordered_map<nir_def *, nir_def *> bias_cache;
+                auto get_bias_sum = [&](nir_def *sarg) -> nir_def * {
+                    auto it = bias_cache.find(sarg);
+                    if (it != bias_cache.end()) return it->second;
+                    nir_def *s = nir_sudot_4x8_iadd(&b, sarg, imm_ones, imm_zero);
+                    bias_cache[sarg] = s;
+                    return s;
+                };
+                std::unordered_map<nir_def *, uint32_t> sarg_counts;
+                std::vector<nir_def *> sarg_order;
+                for (auto &[wa, wb] : matched_dots) {
+                    const uint32_t da = def_loop_depth(wa);
+                    const uint32_t db = def_loop_depth(wb);
+                    nir_def *sarg = wa;
+                    nir_def *uarg = wb;
+                    if (db < da || (db == da && freq[wb] > freq[wa])) {
+                        sarg = wb;
+                        uarg = wa;
+                    }
+                    nir_def *u_shifted = nir_ixor(&b, uarg, nir_imm_int(&b, static_cast<int>(0x80808080u)));
+                    acc = nir_sudot_4x8_iadd(&b, sarg, u_shifted, acc ? acc : imm_zero);
+                    if (sarg_counts[sarg]++ == 0u) {
+                        sarg_order.push_back(sarg);
+                    }
+                }
+                nir_def *total_bias_sum = nullptr;
+                for (nir_def *sarg : sarg_order) {
+                    nir_def *bs = get_bias_sum(sarg);
+                    const uint32_t cnt = sarg_counts[sarg];
+                    nir_def *term = bs;
+                    if (cnt == 2u) term = nir_ishl_imm(&b, bs, 1u);
+                    else if (cnt == 4u) term = nir_ishl_imm(&b, bs, 2u);
+                    else if (cnt > 1u) term = nir_imul_imm(&b, bs, static_cast<int>(cnt));
+                    total_bias_sum = total_bias_sum ? nir_iadd(&b, total_bias_sum, term) : term;
+                }
+                nir_def *res = nir_isub(&b, acc, nir_ishl_imm(&b, total_bias_sum, 7u));
+                nir_def_replace(&root->def, res);
+                impl_progress = true;
+            }
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            any_progress = true;
+        }
+    }
+    if (any_progress) {
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+        nir_opt_cse(nir);
+    }
+    return any_progress;
+}
+
+// Bit-exact (mod 2^32) reassociation of long serial `sudot_4x8_iadd` chains (N >= 6) across
+// unrolled INT8 dot4 iterations into 4 independent interleaved accumulators + combined bias
+// subtraction, eliminating Adreno 740 cat3 `(nop2)` forwarding stalls between consecutive
+// `dp4acc.mixed.low` instructions!
+bool opt_reassociate_dp4acc_chains(nir_shader *nir) {
+    static const bool s_disable = []() {
+        const char *e = std::getenv("NM_AIR_NO_DP4ACC_TREE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disable || !nir || !nir->options || !nir->options->has_sudot_4x8) return false;
+
+    bool any_progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool impl_progress = false;
+        nir_foreach_block (blk, impl) {
+            std::unordered_set<nir_alu_instr *> visited;
+            nir_foreach_instr_safe (instr, blk) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *tail = nir_instr_as_alu(instr);
+                if (visited.count(tail) || tail->def.bit_size != 32u ||
+                    tail->def.num_components != 1u) {
+                    continue;
+                }
+                if (tail->op != nir_op_sudot_4x8_iadd &&
+                    tail->op != nir_op_iadd && tail->op != nir_op_isub) {
+                    continue;
+                }
+                // Only start from the end of an add/sub/sudot chain in this block.
+                bool is_interior = false;
+                if (list_is_singular(&tail->def.uses)) {
+                    nir_src *u = list_first_entry(&tail->def.uses, nir_src, use_link);
+                    nir_instr *ui = nir_src_use_instr(u);
+                    if (ui && ui->block == blk && ui->type == nir_instr_type_alu) {
+                        nir_alu_instr *ua = nir_instr_as_alu(ui);
+                        if (ua->def.bit_size == 32u && ua->def.num_components == 1u &&
+                            ((ua->op == nir_op_sudot_4x8_iadd && &ua->src[2].src == u) ||
+                             ua->op == nir_op_iadd ||
+                             (ua->op == nir_op_isub && &ua->src[0].src == u))) {
+                            is_interior = true;
+                        }
+                    }
+                }
+                if (is_interior) continue;
+
+                struct DotTerm {
+                    nir_def *s;
+                    nir_def *u;
+                };
+                std::vector<DotTerm> dots;
+                std::vector<nir_def *> add_terms;
+                std::vector<nir_def *> sub_terms;
+                std::vector<nir_def *> sub_shl7_terms;
+                std::vector<nir_alu_instr *> chain_nodes;
+
+                nir_def *cur_def = &tail->def;
+                while (cur_def) {
+                    nir_instr *ci = nir_def_instr(cur_def);
+                    if (!ci || ci->block != blk || ci->type != nir_instr_type_alu) break;
+                    nir_alu_instr *ca = nir_instr_as_alu(ci);
+                    if (visited.count(ca) || ca->def.bit_size != 32u || ca->def.num_components != 1u) break;
+                    if (cur_def != &tail->def && !list_is_singular(&cur_def->uses)) break;
+
+                    if (ca->op == nir_op_sudot_4x8_iadd) {
+                        if (ca->src[0].swizzle[0] != 0u || ca->src[1].swizzle[0] != 0u ||
+                            ca->src[2].swizzle[0] != 0u) break;
+                        chain_nodes.push_back(ca);
+                        dots.push_back({ca->src[0].src.ssa, ca->src[1].src.ssa});
+                        cur_def = ca->src[2].src.ssa;
+                    } else if (ca->op == nir_op_isub) {
+                        if (ca->src[0].swizzle[0] != 0u || ca->src[1].swizzle[0] != 0u) break;
+                        chain_nodes.push_back(ca);
+                        nir_def *rhs = ca->src[1].src.ssa;
+                        nir_instr *ri = nir_def_instr(rhs);
+                        if (ri && ri->type == nir_instr_type_alu &&
+                            nir_instr_as_alu(ri)->op == nir_op_ishl &&
+                            nir_instr_as_alu(ri)->src[0].swizzle[0] == 0u &&
+                            nir_src_is_const(nir_instr_as_alu(ri)->src[1].src) &&
+                            nir_src_as_uint(nir_instr_as_alu(ri)->src[1].src) == 7u) {
+                            sub_shl7_terms.push_back(nir_instr_as_alu(ri)->src[0].src.ssa);
+                        } else {
+                            sub_terms.push_back(rhs);
+                        }
+                        cur_def = ca->src[0].src.ssa;
+                    } else if (ca->op == nir_op_iadd) {
+                        if (ca->src[0].swizzle[0] != 0u || ca->src[1].swizzle[0] != 0u) break;
+                        auto is_chain_src = [&](nir_def *d) -> bool {
+                            nir_instr *di = d ? nir_def_instr(d) : nullptr;
+                            if (!di || di->block != blk || di->type != nir_instr_type_alu ||
+                                !list_is_singular(&d->uses)) return false;
+                            nir_op op = nir_instr_as_alu(di)->op;
+                            return op == nir_op_sudot_4x8_iadd || op == nir_op_isub || op == nir_op_iadd;
+                        };
+                        const bool c0 = is_chain_src(ca->src[0].src.ssa);
+                        const bool c1 = is_chain_src(ca->src[1].src.ssa);
+                        if (c0 && !c1) {
+                            chain_nodes.push_back(ca);
+                            add_terms.push_back(ca->src[1].src.ssa);
+                            cur_def = ca->src[0].src.ssa;
+                        } else if (c1 && !c0) {
+                            chain_nodes.push_back(ca);
+                            add_terms.push_back(ca->src[0].src.ssa);
+                            cur_def = ca->src[1].src.ssa;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                for (nir_alu_instr *n : chain_nodes) visited.insert(n);
+                if (dots.size() < 6u) continue;
+                std::reverse(dots.begin(), dots.end());
+
+                b.cursor = nir_before_instr(&tail->instr);
+                nir_def *zero = nir_imm_int(&b, 0);
+                nir_def *lanes[4] = {cur_def ? cur_def : zero, zero, zero, zero};
+                for (size_t k = 0u; k < dots.size(); ++k) {
+                    const size_t l = k & 3u;
+                    lanes[l] = nir_sudot_4x8_iadd(&b, dots[k].s, dots[k].u, lanes[l]);
+                }
+                nir_def *sum = nir_iadd(&b, nir_iadd(&b, lanes[0], lanes[1]),
+                                        nir_iadd(&b, lanes[2], lanes[3]));
+                for (nir_def *t : add_terms) {
+                    sum = nir_iadd(&b, sum, t);
+                }
+                if (!sub_shl7_terms.empty()) {
+                    nir_def *bsum = sub_shl7_terms[0];
+                    for (size_t i = 1u; i < sub_shl7_terms.size(); ++i) {
+                        bsum = nir_iadd(&b, bsum, sub_shl7_terms[i]);
+                    }
+                    sum = nir_isub(&b, sum, nir_ishl_imm(&b, bsum, 7u));
+                }
+                for (nir_def *t : sub_terms) {
+                    sum = nir_isub(&b, sum, t);
+                }
+                nir_def_replace(&tail->def, sum);
+                impl_progress = true;
+            }
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            any_progress = true;
+        }
+    }
+    if (any_progress) {
+        nir_opt_dce(nir);
+        nir_opt_cse(nir);
+    }
+    return any_progress;
+}
+
+// Break long serial fast-math `acc = fma(a_k, b_k, acc)` OR unfused `acc = a_k * b_k + acc`
+// reduction chains (N >= 6, FP16/FP32) into 4 independent interleaved accumulators so Adreno 740
+// eliminates `(nop1)` cat3 forwarding stalls between consecutive `mad.f16` / `mad.f32` instructions
+// (up to 2x ALU issue rate!).
+bool opt_reassociate_fma_reduction_chains(nir_shader *nir) {
+    static const bool s_disable = []() {
+        const char *e = std::getenv("NM_AIR_NO_FMA_TREE_REASSOC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disable || !nir) return false;
+
+    struct FmaStep {
+        nir_alu_instr *add_instr;
+        nir_def *a;
+        nir_def *m;
+        nir_def *acc;
+    };
+
+    auto match_fma_step = [](nir_alu_instr *ins, nir_block *blk, FmaStep &out) -> bool {
+        if (!ins || nir_alu_instr_is_exact(ins) || ins->def.num_components != 1u ||
+            (ins->def.bit_size != 16u && ins->def.bit_size != 32u)) {
+            return false;
+        }
+        if (ins->op == nir_op_ffma || ins->op == nir_op_fmad) {
+            if (ins->src[0].swizzle[0] != 0u || ins->src[1].swizzle[0] != 0u ||
+                ins->src[2].swizzle[0] != 0u) {
+                return false;
+            }
+            out = {ins, ins->src[0].src.ssa, ins->src[1].src.ssa, ins->src[2].src.ssa};
+            return true;
+        }
+        if (ins->op == nir_op_fadd) {
+            if (ins->src[0].swizzle[0] != 0u || ins->src[1].swizzle[0] != 0u) return false;
+            auto is_local_fmul = [&](nir_def *d) -> nir_alu_instr * {
+                nir_instr *di = d ? nir_def_instr(d) : nullptr;
+                if (!di || di->block != blk || di->type != nir_instr_type_alu) return nullptr;
+                nir_alu_instr *ma = nir_instr_as_alu(di);
+                if (ma->op != nir_op_fmul || nir_alu_instr_is_exact(ma) ||
+                    ma->def.bit_size != ins->def.bit_size || ma->def.num_components != 1u ||
+                    ma->src[0].swizzle[0] != 0u || ma->src[1].swizzle[0] != 0u ||
+                    !list_is_singular(&ma->def.uses)) {
+                    return nullptr;
+                }
+                return ma;
+            };
+            nir_alu_instr *m0 = is_local_fmul(ins->src[0].src.ssa);
+            nir_alu_instr *m1 = is_local_fmul(ins->src[1].src.ssa);
+            if (m0 && !m1) {
+                out = {ins, m0->src[0].src.ssa, m0->src[1].src.ssa, ins->src[1].src.ssa};
+                return true;
+            }
+            if (m1 && !m0) {
+                out = {ins, m1->src[0].src.ssa, m1->src[1].src.ssa, ins->src[0].src.ssa};
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool any_progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool impl_progress = false;
+        nir_foreach_block (blk, impl) {
+            std::unordered_set<nir_alu_instr *> visited;
+            nir_foreach_instr_safe (instr, blk) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *tail = nir_instr_as_alu(instr);
+                if (visited.count(tail)) continue;
+                FmaStep tail_step{};
+                if (!match_fma_step(tail, blk, tail_step)) continue;
+
+                // Only start at the end of a chain (not an interior single-use accumulator).
+                bool is_interior = false;
+                if (list_is_singular(&tail->def.uses)) {
+                    nir_src *u = list_first_entry(&tail->def.uses, nir_src, use_link);
+                    nir_instr *ui = nir_src_use_instr(u);
+                    if (ui && ui->block == blk && ui->type == nir_instr_type_alu) {
+                        nir_alu_instr *ua = nir_instr_as_alu(ui);
+                        FmaStep ustep{};
+                        if (match_fma_step(ua, blk, ustep) &&
+                            ua->def.bit_size == tail->def.bit_size &&
+                            ustep.acc == &tail->def) {
+                            is_interior = true;
+                        }
+                    }
+                }
+                if (is_interior) continue;
+
+                // Walk backward along `acc` collecting the serial FMA chain in this block.
+                std::vector<FmaStep> chain;
+                FmaStep cur_step = tail_step;
+                while (true) {
+                    chain.push_back(cur_step);
+                    visited.insert(cur_step.add_instr);
+                    nir_def *prev_def = cur_step.acc;
+                    nir_instr *prev_ins = prev_def ? nir_def_instr(prev_def) : nullptr;
+                    if (!prev_ins || prev_ins->block != blk || prev_ins->type != nir_instr_type_alu ||
+                        !list_is_singular(&prev_def->uses)) {
+                        break;
+                    }
+                    nir_alu_instr *pa = nir_instr_as_alu(prev_ins);
+                    if (visited.count(pa) || pa->def.bit_size != tail->def.bit_size) break;
+                    FmaStep pstep{};
+                    if (!match_fma_step(pa, blk, pstep)) break;
+                    cur_step = pstep;
+                }
+                if (chain.size() < 6u) continue;
+                std::reverse(chain.begin(), chain.end());
+
+                // Emit 4 interleaved accumulators right before `tail` (all operands already dominate).
+                b.cursor = nir_before_instr(&tail->instr);
+                b.fp_math_ctrl = nir_fp_fast_math;
+                auto emit_fma = [&](nir_def *a, nir_def *m, nir_def *c) -> nir_def * {
+                    if (tail->op == nir_op_fmad) return nir_fmad(&b, a, m, c);
+                    if (tail->op == nir_op_ffma) return nir_ffma(&b, a, m, c);
+                    return nir_fadd(&b, nir_fmul(&b, a, m), c);
+                };
+                nir_def *lanes[4];
+                lanes[0] = emit_fma(chain[0].a, chain[0].m, chain[0].acc);
+                lanes[1] = nir_fmul(&b, chain[1].a, chain[1].m);
+                lanes[2] = nir_fmul(&b, chain[2].a, chain[2].m);
+                lanes[3] = nir_fmul(&b, chain[3].a, chain[3].m);
+                for (size_t k = 4u; k < chain.size(); ++k) {
+                    const size_t l = k & 3u;
+                    lanes[l] = emit_fma(chain[k].a, chain[k].m, lanes[l]);
+                }
+                nir_def *sum01 = nir_fadd(&b, lanes[0], lanes[1]);
+                nir_def *sum23 = nir_fadd(&b, lanes[2], lanes[3]);
+                nir_def *total = nir_fadd(&b, sum01, sum23);
+                nir_def_replace(&tail->def, total);
+                impl_progress = true;
+            }
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            any_progress = true;
+        }
+    }
+    if (any_progress) {
+        nir_opt_dce(nir);
+    }
+    return any_progress;
+}
+
+// Fast-math algebraic simplification for scaled affine FMAs and unrolled float counter offsets:
+//  1) `fmad(fmul(v, fmad(x, c1, c2)), c3, c4)` -> `fmad(v, fmad(x, c1*c3, c2*c3), c4)`
+//     (and `fadd(fmul(fmul(v, fmad/fadd_mul), c3), c4)`), eliminating a redundant `mul.f` per lane.
+//  2) `fmad(u2f32(iadd(idx, k_small)), c1, c2)` -> `fmad(u2f32(idx), c1, c2 + k*c1)` when `u2f32(idx)`
+//     is already computed in the same block and `idx` is a bounded small loop counter (< 2^20),
+//     eliminating redundant `cov.u32f32` + `add.u` in unrolled loops!
+bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
+    static const bool s_disable = []() {
+        const char *e = std::getenv("NM_AIR_NO_FMAD_SCALE_FOLD");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disable || !nir) return false;
+
+    auto get_f32_const = [](nir_def *d, unsigned swiz, float &out) -> bool {
+        if (!d || d->bit_size != 32u) return false;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins || ins->type != nir_instr_type_load_const) return false;
+        const nir_load_const_instr *lc = nir_instr_as_load_const(ins);
+        if (swiz >= lc->def.num_components) return false;
+        out = lc->value[swiz].f32;
+        return std::isfinite(out);
+    };
+
+    auto match_affine_const = [&](nir_def *d, nir_def *&out_x, float &out_c1, float &out_c2) -> bool {
+        if (!d || d->bit_size != 32u || d->num_components != 1u) return false;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins || ins->type != nir_instr_type_alu) return false;
+        nir_alu_instr *a = nir_instr_as_alu(ins);
+        if (nir_alu_instr_is_exact(a)) return false;
+        if (a->op == nir_op_fmad || a->op == nir_op_ffma) {
+            if (!get_f32_const(a->src[2].src.ssa, a->src[2].swizzle[0], out_c2)) return false;
+            if (get_f32_const(a->src[1].src.ssa, a->src[1].swizzle[0], out_c1) &&
+                a->src[0].swizzle[0] == 0u && a->src[0].src.ssa->num_components == 1u) {
+                out_x = a->src[0].src.ssa;
+                return true;
+            }
+            if (get_f32_const(a->src[0].src.ssa, a->src[0].swizzle[0], out_c1) &&
+                a->src[1].swizzle[0] == 0u && a->src[1].src.ssa->num_components == 1u) {
+                out_x = a->src[1].src.ssa;
+                return true;
+            }
+        } else if (a->op == nir_op_fadd) {
+            auto try_add_mul = [&](const nir_alu_src &msrc, const nir_alu_src &csrc) -> bool {
+                if (!get_f32_const(csrc.src.ssa, csrc.swizzle[0], out_c2)) return false;
+                if (msrc.swizzle[0] != 0u) return false;
+                nir_instr *mi = nir_def_instr(msrc.src.ssa);
+                if (!mi || mi->type != nir_instr_type_alu) return false;
+                nir_alu_instr *ma = nir_instr_as_alu(mi);
+                if (ma->op != nir_op_fmul || nir_alu_instr_is_exact(ma) ||
+                    ma->def.bit_size != 32u || ma->def.num_components != 1u) {
+                    return false;
+                }
+                if (get_f32_const(ma->src[1].src.ssa, ma->src[1].swizzle[0], out_c1) &&
+                    ma->src[0].swizzle[0] == 0u && ma->src[0].src.ssa->num_components == 1u) {
+                    out_x = ma->src[0].src.ssa;
+                    return true;
+                }
+                if (get_f32_const(ma->src[0].src.ssa, ma->src[0].swizzle[0], out_c1) &&
+                    ma->src[1].swizzle[0] == 0u && ma->src[1].src.ssa->num_components == 1u) {
+                    out_x = ma->src[1].src.ssa;
+                    return true;
+                }
+                return false;
+            };
+            if (try_add_mul(a->src[0], a->src[1]) || try_add_mul(a->src[1], a->src[0])) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool any_progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool impl_progress = false;
+        nir_foreach_block (blk, impl) {
+            // Map integer base def -> its already-computed u2f32(base) in this block.
+            std::unordered_map<nir_def *, nir_def *> base_u2f;
+            nir_foreach_instr (ins, blk) {
+                if (ins->type != nir_instr_type_alu) continue;
+                nir_alu_instr *a = nir_instr_as_alu(ins);
+                if (a->op == nir_op_u2f32 && a->def.num_components == 1u &&
+                    a->src[0].swizzle[0] == 0u && a->src[0].src.ssa->bit_size == 32u) {
+                    base_u2f.emplace(a->src[0].src.ssa, &a->def);
+                }
+            }
+
+            // Pre-pass inside each block:
+            //  0A) fadd(u2f32(iadd(base, k)), c0) -> fadd(u2f32(base), c0 + k) for small loop PHIs.
+            //  0B) fmul(fadd(x, c0), c1) -> fadd(fmul(x, c1), c0*c1) and
+            //      fadd(fadd(x, c0), c1) -> fadd(x, c0 + c1) when single-use, exposing nested
+            //      affine forms (`(v * scale + b1) * c3 + b2`) for immediate scale folding!
+            for (int pre_iter = 0; pre_iter < 3; ++pre_iter) {
+                bool pre_changed = false;
+                nir_foreach_instr_safe (pinstr, blk) {
+                    if (pinstr->type != nir_instr_type_alu) continue;
+                    nir_alu_instr *pa = nir_instr_as_alu(pinstr);
+                    if (nir_alu_instr_is_exact(pa) || pa->def.bit_size != 32u ||
+                        pa->def.num_components != 1u) continue;
+                    if (pa->op == nir_op_fadd) {
+                        float c0 = 0.0f;
+                        nir_def *other = nullptr;
+                        if (get_f32_const(pa->src[1].src.ssa, pa->src[1].swizzle[0], c0) &&
+                            pa->src[0].swizzle[0] == 0u) {
+                            other = pa->src[0].src.ssa;
+                        } else if (get_f32_const(pa->src[0].src.ssa, pa->src[0].swizzle[0], c0) &&
+                                   pa->src[1].swizzle[0] == 0u) {
+                            other = pa->src[1].src.ssa;
+                        }
+                        if (!other) continue;
+                        nir_instr *oi = nir_def_instr(other);
+                        if (!oi || oi->block != blk || oi->type != nir_instr_type_alu) continue;
+                        nir_alu_instr *oa = nir_instr_as_alu(oi);
+                        if (oa->op == nir_op_u2f32 && !base_u2f.empty() &&
+                            oa->src[0].swizzle[0] == 0u && oa->src[0].src.ssa->bit_size == 32u) {
+                            nir_instr *ivi = nir_def_instr(oa->src[0].src.ssa);
+                            if (ivi && ivi->block == blk && ivi->type == nir_instr_type_alu &&
+                                nir_instr_as_alu(ivi)->op == nir_op_iadd) {
+                                nir_alu_instr *ia = nir_instr_as_alu(ivi);
+                                nir_def *base = nullptr;
+                                uint32_t k = 0u;
+                                if (nir_src_is_const(ia->src[1].src)) {
+                                    base = ia->src[0].src.ssa;
+                                    k = static_cast<uint32_t>(nir_src_as_uint(ia->src[1].src));
+                                } else if (nir_src_is_const(ia->src[0].src)) {
+                                    base = ia->src[1].src.ssa;
+                                    k = static_cast<uint32_t>(nir_src_as_uint(ia->src[0].src));
+                                }
+                                auto it = (k >= 1u && k <= 64u && base) ? base_u2f.find(base) : base_u2f.end();
+                                bool base_small_phi = false;
+                                if (it != base_u2f.end() && nir_def_instr(base)->type == nir_instr_type_phi) {
+                                    nir_phi_instr *bphi = nir_instr_as_phi(nir_def_instr(base));
+                                    if (bphi->instr.block == blk) {
+                                        nir_foreach_phi_src (ps, bphi) {
+                                            if (nir_src_is_const(ps->src) &&
+                                                nir_src_as_uint(ps->src) < 1048576ULL) {
+                                                base_small_phi = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (base_small_phi) {
+                                    b.cursor = nir_before_instr(&pa->instr);
+                                    b.fp_math_ctrl = nir_fp_fast_math;
+                                    nir_def_replace(&pa->def, nir_fadd(&b, it->second,
+                                                                       nir_imm_float(&b, c0 + static_cast<float>(k))));
+                                    pre_changed = true;
+                                    impl_progress = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (oa->op == nir_op_fadd && !nir_alu_instr_is_exact(oa) &&
+                            oa->def.bit_size == 32u && oa->def.num_components == 1u) {
+                            float c1 = 0.0f;
+                            nir_def *x = nullptr;
+                            if (get_f32_const(oa->src[1].src.ssa, oa->src[1].swizzle[0], c1) &&
+                                oa->src[0].swizzle[0] == 0u) {
+                                x = oa->src[0].src.ssa;
+                            } else if (get_f32_const(oa->src[0].src.ssa, oa->src[0].swizzle[0], c1) &&
+                                       oa->src[1].swizzle[0] == 0u) {
+                                x = oa->src[1].src.ssa;
+                            }
+                            if (x && std::isfinite(c0 + c1)) {
+                                b.cursor = nir_before_instr(&pa->instr);
+                                b.fp_math_ctrl = nir_fp_fast_math;
+                                nir_def_replace(&pa->def, nir_fadd(&b, x, nir_imm_float(&b, c0 + c1)));
+                                pre_changed = true;
+                                impl_progress = true;
+                                continue;
+                            }
+                        }
+                    } else if (pa->op == nir_op_fmul) {
+                        float c1 = 0.0f;
+                        nir_def *other = nullptr;
+                        if (get_f32_const(pa->src[1].src.ssa, pa->src[1].swizzle[0], c1) &&
+                            pa->src[0].swizzle[0] == 0u) {
+                            other = pa->src[0].src.ssa;
+                        } else if (get_f32_const(pa->src[0].src.ssa, pa->src[0].swizzle[0], c1) &&
+                                   pa->src[1].swizzle[0] == 0u) {
+                            other = pa->src[1].src.ssa;
+                        }
+                        if (!other || !list_is_singular(&other->uses)) continue;
+                        nir_instr *oi = nir_def_instr(other);
+                        if (!oi || oi->block != blk || oi->type != nir_instr_type_alu) continue;
+                        nir_alu_instr *oa = nir_instr_as_alu(oi);
+                        if (oa->op == nir_op_fadd && !nir_alu_instr_is_exact(oa) &&
+                            oa->def.bit_size == 32u && oa->def.num_components == 1u) {
+                            float c0 = 0.0f;
+                            nir_def *x = nullptr;
+                            if (get_f32_const(oa->src[1].src.ssa, oa->src[1].swizzle[0], c0) &&
+                                oa->src[0].swizzle[0] == 0u) {
+                                x = oa->src[0].src.ssa;
+                            } else if (get_f32_const(oa->src[0].src.ssa, oa->src[0].swizzle[0], c0) &&
+                                       oa->src[1].swizzle[0] == 0u) {
+                                x = oa->src[1].src.ssa;
+                            }
+                            if (x && std::isfinite(c0 * c1)) {
+                                b.cursor = nir_before_instr(&pa->instr);
+                                b.fp_math_ctrl = nir_fp_fast_math;
+                                nir_def *res = nir_fadd(&b, nir_fmul(&b, x, nir_imm_float(&b, c1)),
+                                                        nir_imm_float(&b, c0 * c1));
+                                nir_def_replace(&pa->def, res);
+                                pre_changed = true;
+                                impl_progress = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if (!pre_changed) break;
+            }
+
+            nir_foreach_instr_safe (instr, blk) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *a = nir_instr_as_alu(instr);
+                if (nir_alu_instr_is_exact(a) || a->def.bit_size != 32u ||
+                    a->def.num_components != 1u) {
+                    continue;
+                }
+                // Pattern 2: fmad/fadd(fmul(u2f32(iadd(idx, k)), c1), c2) -> fmad/fadd(fmul(u2f32(idx), c1), c2 + k*c1)
+                if ((a->op == nir_op_fmad || a->op == nir_op_ffma || a->op == nir_op_fadd) && !base_u2f.empty()) {
+                    nir_def *x = nullptr;
+                    float c1 = 0.0f, c2 = 0.0f;
+                    if (match_affine_const(&a->def, x, c1, c2) && x &&
+                        nir_def_instr(x)->type == nir_instr_type_alu &&
+                        nir_instr_as_alu(nir_def_instr(x))->op == nir_op_u2f32) {
+                        nir_def *iv = nir_instr_as_alu(nir_def_instr(x))->src[0].src.ssa;
+                        nir_instr *ivi = iv ? nir_def_instr(iv) : nullptr;
+                        if (ivi && ivi->block == blk && ivi->type == nir_instr_type_alu &&
+                            nir_instr_as_alu(ivi)->op == nir_op_iadd) {
+                            nir_alu_instr *ia = nir_instr_as_alu(ivi);
+                            nir_def *base = nullptr;
+                            uint32_t k = 0u;
+                            if (nir_src_is_const(ia->src[1].src)) {
+                                base = ia->src[0].src.ssa;
+                                k = static_cast<uint32_t>(nir_src_as_uint(ia->src[1].src));
+                            } else if (nir_src_is_const(ia->src[0].src)) {
+                                base = ia->src[1].src.ssa;
+                                k = static_cast<uint32_t>(nir_src_as_uint(ia->src[0].src));
+                            }
+                            auto it = (k >= 1u && k <= 64u && base) ? base_u2f.find(base) : base_u2f.end();
+                            // Verify `base` is a small constant-initialized loop PHI (zero uint32 wraparound).
+                            bool base_small_phi = false;
+                            if (it != base_u2f.end() && nir_def_instr(base)->type == nir_instr_type_phi) {
+                                nir_phi_instr *bphi = nir_instr_as_phi(nir_def_instr(base));
+                                if (bphi->instr.block == blk) {
+                                    nir_foreach_phi_src (ps, bphi) {
+                                        if (nir_src_is_const(ps->src) &&
+                                            nir_src_as_uint(ps->src) < 1048576ULL) {
+                                            base_small_phi = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (base_small_phi) {
+                                b.cursor = nir_before_instr(&a->instr);
+                                b.fp_math_ctrl = nir_fp_fast_math;
+                                nir_def *new_c2 = nir_imm_float(&b, c2 + static_cast<float>(k) * c1);
+                                nir_def *new_f = (a->op == nir_op_fmad)
+                                    ? nir_fmad(&b, it->second, nir_imm_float(&b, c1), new_c2)
+                                    : (a->op == nir_op_ffma)
+                                        ? nir_ffma(&b, it->second, nir_imm_float(&b, c1), new_c2)
+                                        : nir_fadd(&b, nir_fmul(&b, it->second, nir_imm_float(&b, c1)), new_c2);
+                                nir_def_replace(&a->def, new_f);
+                                impl_progress = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Pattern 1:
+                //  1A) fmad/fmul(fmul(v, affine(x, c1, c2)), c3, [c4]) -> fmad/fmul(v, affine(x, c1*c3, c2*c3), [c4])
+                //  1B) fmad/fmul(fmul(v, c3), affine(x, c1, c2), [c4]) -> fmad/fmul(v, affine(x, c1*c3, c2*c3), [c4])
+                //  1C) fmul/fmad(fmul(p, k1), fmul(q, k2), [c4]) where k1*k2 == 1.0 -> fmul/fmad(p, q, [c4])
+                //      (cancels `0.5 * x * (2.0 * rcp(...))` in GELU/Swish!)
+                auto match_mul_const = [&](nir_def *d, nir_def *&out_v, float &out_k) -> bool {
+                    if (!d || d->bit_size != 32u || d->num_components != 1u) return false;
+                    nir_instr *mi = nir_def_instr(d);
+                    if (!mi || mi->block != blk || mi->type != nir_instr_type_alu) return false;
+                    nir_alu_instr *ma = nir_instr_as_alu(mi);
+                    if (ma->op != nir_op_fmul || nir_alu_instr_is_exact(ma) ||
+                        ma->def.bit_size != 32u || ma->def.num_components != 1u) return false;
+                    if (get_f32_const(ma->src[1].src.ssa, ma->src[1].swizzle[0], out_k) &&
+                        ma->src[0].swizzle[0] == 0u && ma->src[0].src.ssa->num_components == 1u) {
+                        out_v = ma->src[0].src.ssa;
+                        return true;
+                    }
+                    if (get_f32_const(ma->src[0].src.ssa, ma->src[0].swizzle[0], out_k) &&
+                        ma->src[1].swizzle[0] == 0u && ma->src[1].src.ssa->num_components == 1u) {
+                        out_v = ma->src[1].src.ssa;
+                        return true;
+                    }
+                    return false;
+                };
+
+                if ((a->op == nir_op_fmul || a->op == nir_op_fmad || a->op == nir_op_ffma) &&
+                    a->src[0].swizzle[0] == 0u && a->src[1].swizzle[0] == 0u) {
+                    nir_def *p = nullptr, *q = nullptr;
+                    float k1 = 0.0f, k2 = 0.0f;
+                    if (match_mul_const(a->src[0].src.ssa, p, k1) &&
+                        match_mul_const(a->src[1].src.ssa, q, k2) &&
+                        std::fabs(k1 * k2 - 1.0f) <= 1e-6f) {
+                        b.cursor = nir_before_instr(&a->instr);
+                        b.fp_math_ctrl = nir_fp_fast_math;
+                        nir_def *res = nullptr;
+                        if (a->op == nir_op_fmul) {
+                            res = nir_fmul(&b, p, q);
+                        } else {
+                            nir_def *c4 = a->src[2].src.ssa;
+                            if (a->src[2].swizzle[0] != 0u || c4->num_components != 1u) {
+                                c4 = nir_channel(&b, c4, a->src[2].swizzle[0]);
+                            }
+                            res = (a->op == nir_op_fmad) ? nir_fmad(&b, p, q, c4)
+                                                         : nir_ffma(&b, p, q, c4);
+                        }
+                        nir_def_replace(&a->def, res);
+                        impl_progress = true;
+                        continue;
+                    }
+                }
+
+                if (a->op == nir_op_fmul || a->op == nir_op_fmad || a->op == nir_op_ffma) {
+                    nir_def *v = nullptr, *aff_x = nullptr;
+                    float c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                    bool matched = false;
+                    // Form 1A: fmul/fmad(fmul(v, affine), c3, [c4])
+                    nir_def *prod_def = nullptr;
+                    if (get_f32_const(a->src[1].src.ssa, a->src[1].swizzle[0], c3) &&
+                        a->src[0].swizzle[0] == 0u) {
+                        prod_def = a->src[0].src.ssa;
+                    } else if (get_f32_const(a->src[0].src.ssa, a->src[0].swizzle[0], c3) &&
+                               a->src[1].swizzle[0] == 0u) {
+                        prod_def = a->src[1].src.ssa;
+                    }
+                    if (prod_def && list_is_singular(&prod_def->uses)) {
+                        nir_instr *pi = nir_def_instr(prod_def);
+                        if (pi && pi->block == blk && pi->type == nir_instr_type_alu) {
+                            nir_alu_instr *pm = nir_instr_as_alu(pi);
+                            if (pm->op == nir_op_fmul && !nir_alu_instr_is_exact(pm) &&
+                                pm->def.bit_size == 32u && pm->def.num_components == 1u &&
+                                pm->src[0].swizzle[0] == 0u && pm->src[1].swizzle[0] == 0u) {
+                                if (match_affine_const(pm->src[1].src.ssa, aff_x, c1, c2)) {
+                                    v = pm->src[0].src.ssa;
+                                    matched = true;
+                                } else if (match_affine_const(pm->src[0].src.ssa, aff_x, c1, c2)) {
+                                    v = pm->src[1].src.ssa;
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                    // Form 1B: fmul/fmad(fmul(v, c3), affine(x, c1, c2), [c4])
+                    if (!matched && a->src[0].swizzle[0] == 0u && a->src[1].swizzle[0] == 0u) {
+                        if (list_is_singular(&a->src[0].src.ssa->uses) &&
+                            match_mul_const(a->src[0].src.ssa, v, c3) &&
+                            match_affine_const(a->src[1].src.ssa, aff_x, c1, c2)) {
+                            matched = true;
+                        } else if (list_is_singular(&a->src[1].src.ssa->uses) &&
+                                   match_mul_const(a->src[1].src.ssa, v, c3) &&
+                                   match_affine_const(a->src[0].src.ssa, aff_x, c1, c2)) {
+                            matched = true;
+                        }
+                    }
+                    if (!matched || !v || !aff_x || !std::isfinite(c1 * c3) || !std::isfinite(c2 * c3)) continue;
+                    b.cursor = nir_before_instr(&a->instr);
+                    b.fp_math_ctrl = nir_fp_fast_math;
+                    nir_def *new_scale = nir_fadd(&b, nir_fmul(&b, aff_x, nir_imm_float(&b, c1 * c3)),
+                                                  nir_imm_float(&b, c2 * c3));
+                    nir_def *res = nullptr;
+                    if (a->op == nir_op_fmul) {
+                        res = nir_fmul(&b, v, new_scale);
+                    } else {
+                        nir_def *c4 = a->src[2].src.ssa;
+                        if (a->src[2].swizzle[0] != 0u || c4->num_components != 1u) {
+                            c4 = nir_channel(&b, c4, a->src[2].swizzle[0]);
+                        }
+                        res = (a->op == nir_op_fmad)
+                            ? nir_fmad(&b, v, new_scale, c4)
+                            : nir_ffma(&b, v, new_scale, c4);
+                    }
+                    nir_def_replace(&a->def, res);
+                    impl_progress = true;
+                }
+            }
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            any_progress = true;
+        }
+    }
+    if (any_progress) {
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+        nir_opt_cse(nir);
+    }
+    return any_progress;
+}
+
+// Collapse linear combinations of loop-invariant affine functions of a single loop-varying
+// FP32 scalar `t` inside direct loop-body blocks (`inv_c * (t*a1 + b1) + inv_d * (t*a2 + b2)`
+// -> `fmad(t, inv_c*a1 + inv_d*a2, inv_c*b1 + inv_d*b2)`). Lets `run_nm_licm` hoist 3D rotation
+// matrices and constant offsets completely out of raymarching/volumetric loops!
+bool reassociate_loop_invariant_affine_combos(nir_shader *nir) {
+    static const bool s_disable = []() {
+        const char *e = std::getenv("NM_AIR_NO_LOOP_AFFINE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disable || !nir) return false;
+
+    auto is_inv_in_loop = [](auto &&self, nir_def *d, nir_loop *lp, int depth) -> bool {
+        if (!d) return false;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins) return false;
+        if (ins->type == nir_instr_type_load_const) return true;
+        bool inside = false;
+        for (nir_cf_node *cf = ins->block ? &ins->block->cf_node : nullptr; cf; cf = cf->parent) {
+            if (cf == &lp->cf_node) { inside = true; break; }
+        }
+        if (!inside) return true;
+        if (depth >= 4 || ins->type != nir_instr_type_alu) return false;
+        nir_alu_instr *a = nir_instr_as_alu(ins);
+        if (nir_alu_instr_is_exact(a)) return false;
+        switch (a->op) {
+            case nir_op_fadd: case nir_op_fmul: case nir_op_fmad: case nir_op_ffma:
+            case nir_op_fneg: case nir_op_fabs: {
+                const unsigned nsrc = nir_op_infos[a->op].num_inputs;
+                for (unsigned i = 0; i < nsrc; ++i) {
+                    if (!self(self, a->src[i].src.ssa, lp, depth + 1)) return false;
+                }
+                return true;
+            }
+            default: return false;
+        }
+    };
+
+    struct AffineExpr {
+        nir_def *var = nullptr;   // single loop-varying scalar t
+        nir_def *slope = nullptr; // loop-invariant (or nullptr for 1.0)
+        nir_def *bias = nullptr;  // loop-invariant (or nullptr for 0.0)
+        uint32_t ops = 0u;        // number of collapsed affine ops
+        bool is_trivial_var = false;
+    };
+
+    uint32_t total_rewrites = 0u;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool impl_progress = false;
+        nir_foreach_block (block, impl) {
+            if (!block->cf_node.parent || block->cf_node.parent->type != nir_cf_node_loop) continue;
+            nir_loop *lp = nir_cf_node_as_loop(block->cf_node.parent);
+            auto check_inv = [&](nir_def *d) -> bool {
+                return is_inv_in_loop(is_inv_in_loop, d, lp, 0);
+            };
+            std::unordered_map<nir_def *, AffineExpr> aff;
+            std::vector<nir_alu_instr *> candidates;
+
+            auto get_aff = [&](nir_def *d) -> AffineExpr {
+                auto it = aff.find(d);
+                if (it != aff.end()) return it->second;
+                if (d && d->bit_size == 32u && d->num_components == 1u && !check_inv(d)) {
+                    AffineExpr e;
+                    e.var = d;
+                    e.ops = 0u;
+                    e.is_trivial_var = true;
+                    return e;
+                }
+                return AffineExpr{};
+            };
+
+            auto mk_mul = [&](nir_def *x, nir_def *y) -> nir_def * {
+                if (!x) return y;
+                if (!y) return x;
+                return nir_fmul(&b, x, y);
+            };
+            auto mk_add = [&](nir_def *x, nir_def *y) -> nir_def * {
+                if (!x) return y;
+                if (!y) return x;
+                return nir_fadd(&b, x, y);
+            };
+            auto mk_neg = [&](nir_def *x) -> nir_def * {
+                return x ? nir_fneg(&b, x) : nir_imm_float(&b, -1.0f);
+            };
+
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_alu) continue;
+                nir_alu_instr *alu = nir_instr_as_alu(instr);
+                if (alu->def.bit_size != 32u || alu->def.num_components != 1u ||
+                    nir_alu_instr_is_exact(alu)) {
+                    continue;
+                }
+                b.cursor = nir_before_instr(instr);
+                b.fp_math_ctrl = nir_fp_fast_math;
+
+                AffineExpr res;
+                if (alu->op == nir_op_fneg && alu->src[0].swizzle[0] == 0u) {
+                    AffineExpr x = get_aff(alu->src[0].src.ssa);
+                    if (x.var && !x.is_trivial_var) {
+                        res.var = x.var;
+                        res.slope = mk_neg(x.slope);
+                        res.bias = x.bias ? nir_fneg(&b, x.bias) : nullptr;
+                        res.ops = x.ops + 1u;
+                    }
+                } else if (alu->op == nir_op_fmul &&
+                           alu->src[0].swizzle[0] == 0u && alu->src[1].swizzle[0] == 0u) {
+                    nir_def *s0 = alu->src[0].src.ssa;
+                    nir_def *s1 = alu->src[1].src.ssa;
+                    const bool i0 = check_inv(s0), i1 = check_inv(s1);
+                    if (i0 != i1) {
+                        nir_def *c = i0 ? s0 : s1;
+                        AffineExpr x = get_aff(i0 ? s1 : s0);
+                        if (x.var) {
+                            res.var = x.var;
+                            res.slope = mk_mul(x.slope, c);
+                            res.bias = x.bias ? nir_fmul(&b, x.bias, c) : nullptr;
+                            res.ops = x.ops + 1u;
+                        }
+                    }
+                } else if (alu->op == nir_op_fadd &&
+                           alu->src[0].swizzle[0] == 0u && alu->src[1].swizzle[0] == 0u) {
+                    nir_def *s0 = alu->src[0].src.ssa;
+                    nir_def *s1 = alu->src[1].src.ssa;
+                    const bool i0 = check_inv(s0), i1 = check_inv(s1);
+                    if (i0 != i1) {
+                        nir_def *d = i0 ? s0 : s1;
+                        AffineExpr x = get_aff(i0 ? s1 : s0);
+                        if (x.var) {
+                            res.var = x.var;
+                            res.slope = x.slope;
+                            res.bias = mk_add(x.bias, d);
+                            res.ops = x.ops + 1u;
+                        }
+                    } else if (!i0 && !i1) {
+                        AffineExpr x = get_aff(s0);
+                        AffineExpr y = get_aff(s1);
+                        if (x.var && y.var && x.var == y.var && (!x.is_trivial_var || !y.is_trivial_var)) {
+                            res.var = x.var;
+                            nir_def *xs = x.slope ? x.slope : nir_imm_float(&b, 1.0f);
+                            nir_def *ys = y.slope ? y.slope : nir_imm_float(&b, 1.0f);
+                            res.slope = nir_fadd(&b, xs, ys);
+                            res.bias = mk_add(x.bias, y.bias);
+                            res.ops = x.ops + y.ops + 1u;
+                        }
+                    }
+                } else if ((alu->op == nir_op_fmad || alu->op == nir_op_ffma) &&
+                           alu->src[0].swizzle[0] == 0u && alu->src[1].swizzle[0] == 0u &&
+                           alu->src[2].swizzle[0] == 0u) {
+                    nir_def *s0 = alu->src[0].src.ssa;
+                    nir_def *s1 = alu->src[1].src.ssa;
+                    nir_def *s2 = alu->src[2].src.ssa;
+                    const bool i0 = check_inv(s0), i1 = check_inv(s1), i2 = check_inv(s2);
+                    if (i0 != i1) {
+                        nir_def *c = i0 ? s0 : s1;
+                        AffineExpr x = get_aff(i0 ? s1 : s0);
+                        if (x.var && i2) {
+                            res.var = x.var;
+                            res.slope = mk_mul(x.slope, c);
+                            res.bias = x.bias ? nir_fmad(&b, x.bias, c, s2) : s2;
+                            res.ops = x.ops + 1u;
+                        } else if (x.var && !i2) {
+                            AffineExpr y = get_aff(s2);
+                            if (y.var && y.var == x.var) {
+                                res.var = x.var;
+                                nir_def *xs = x.slope ? x.slope : nir_imm_float(&b, 1.0f);
+                                nir_def *ys = y.slope ? y.slope : nir_imm_float(&b, 1.0f);
+                                res.slope = nir_fmad(&b, xs, c, ys);
+                                res.bias = x.bias ? (y.bias ? nir_fmad(&b, x.bias, c, y.bias) : nir_fmul(&b, x.bias, c))
+                                                  : y.bias;
+                                res.ops = x.ops + y.ops + 1u;
+                            }
+                        }
+                    }
+                }
+
+                if (res.var) {
+                    aff[&alu->def] = res;
+                    if (res.ops >= 2u) {
+                        candidates.push_back(alu);
+                    }
+                }
+            }
+
+            // Rewrite leaf affine expressions (ops >= 2 and having at least one non-affine consumer)
+            // directly to `fmad(t, slope, bias)`. Cap at 10 rewrites per loop to bound live-ins.
+            uint32_t loop_rewrites = 0u;
+            for (nir_alu_instr *cand : candidates) {
+                if (loop_rewrites >= 10u) break;
+                bool has_non_affine_use = false;
+                nir_foreach_use_including_if (u, &cand->def) {
+                    if (nir_src_is_if(u)) { has_non_affine_use = true; break; }
+                    nir_instr *ui = nir_src_use_instr(u);
+                    if (!ui || ui->block != block || ui->type != nir_instr_type_alu ||
+                        !aff.count(&nir_instr_as_alu(ui)->def)) {
+                        has_non_affine_use = true;
+                        break;
+                    }
+                }
+                if (!has_non_affine_use) continue;
+                const AffineExpr &e = aff[&cand->def];
+                b.cursor = nir_before_instr(&cand->instr);
+                b.fp_math_ctrl = nir_fp_fast_math;
+                nir_def *rep = nullptr;
+                if (e.slope && e.bias) {
+                    rep = nir_fmad(&b, e.var, e.slope, e.bias);
+                } else if (e.slope) {
+                    rep = nir_fmul(&b, e.var, e.slope);
+                } else if (e.bias) {
+                    rep = nir_fadd(&b, e.var, e.bias);
+                } else {
+                    rep = e.var;
+                }
+                nir_def_replace(&cand->def, rep);
+                ++loop_rewrites;
+                ++total_rewrites;
+                impl_progress = true;
+            }
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+        }
+    }
+    if (total_rewrites > 0u) {
+        nir_opt_constant_folding(nir);
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+        nir_opt_cse(nir);
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 #endif
 
@@ -11304,6 +12691,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     struct ir3_shader_nir_options ir3_nir_opts{};
     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
     if (!legacy_v34_mode()) {
+        opt_fold_packed_int8_dot4(nir);
+        opt_reassociate_dp4acc_chains(nir);
+        opt_reassociate_fma_reduction_chains(nir);
+        opt_fold_const_scale_into_fmad(nir);
         disable_dynamic_ubo_push(nir);
         fold_bit_permutations_to_bfrev(nir);
         fold_half_integer_pow(nir);
@@ -11335,7 +12726,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         pre_licm_nir = nir_shader_clone(nullptr, nir);
         const NmLicmMode lmode = s_licm_spec ? NmLicmMode::FullSpec : NmLicmMode::DomOnly;
         licm_changed = run_nm_licm(nir, lmode);
-        if (reassociate_loop_invariant_affine(nir)) {
+        bool aff_changed = reassociate_loop_invariant_affine_combos(nir);
+        aff_changed |= reassociate_loop_invariant_affine(nir);
+        if (aff_changed) {
             licm_changed = true;
             run_nm_licm(nir, lmode);
         }
@@ -11372,28 +12765,33 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // Keep a pre-hoist clone for Compute/Fragment shaders so if aggressive uniform-if hoisting
     // introduces private-memory spilling (pvtmem_size > 0) or drops double_threadsize (W128->W64),
     // we cleanly fall back to conservative v47 hoisting with zero regressions.
+    const bool has_any_if_for_hoist =
+        !legacy_v34_mode() &&
+        (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
+        shader_has_any_if(nir);
     nir_shader *pre_hoist_nir =
-        (!legacy_v34_mode() &&
-         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
-            ? nir_shader_clone(nullptr, nir)
-            : nullptr;
+        has_any_if_for_hoist ? nir_shader_clone(nullptr, nir) : nullptr;
     mark_speculatable_global_const_loads(nir);
     const uint32_t initial_hoisted_scalars =
-        hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
+        has_any_if_for_hoist ? hoist_uniform_if_const_loads(nir, /*aggressive=*/true) : 0u;
     if (initial_hoisted_scalars == 0u && pre_hoist_nir) {
         ralloc_free(pre_hoist_nir);
         pre_hoist_nir = nullptr;
     }
-    mark_speculatable_global_const_loads(nir);
+    if (initial_hoisted_scalars > 0u) {
+        mark_speculatable_global_const_loads(nir);
+    }
     // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
     // sharing 64-bit base pointers across long live ranges pushes a borderline 48-GPR shader
     // into private-memory spilling (pvtmem_size > 0), we fall back cleanly without spilling.
+    const bool has_global_mem_ops = shader_has_load_global(nir);
     nir_shader *pre_global_ir3_nir =
-        (!legacy_v34_mode() &&
+        (!legacy_v34_mode() && has_global_mem_ops &&
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
-    const bool initial_global_ir3_changed = lower_global_to_ir3_base_offset(nir);
+    const bool initial_global_ir3_changed =
+        has_global_mem_ops ? lower_global_to_ir3_base_offset(nir) : false;
     if (!initial_global_ir3_changed && pre_global_ir3_nir) {
         ralloc_free(pre_global_ir3_nir);
         pre_global_ir3_nir = nullptr;
@@ -11682,14 +13080,29 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         !(res.meta.uses_subgroups && cs_wg_size > 64u);
     const bool eligible_occ_clone =
         eligible_w128_retry || eligible_cs_w8_occ_retry || eligible_cs_single_low_occ;
-    nir_shader *spill_retry_nir =
-        eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *w128_retry_nir =
         eligible_occ_clone ? nir_shader_clone(nullptr, nir) : nullptr;
+    nir_shader *spill_retry_nir =
+        (eligible_single_on_spill && !w128_retry_nir) ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *safe_delay_nir =
         (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
+
+    const uint32_t sy_producer_count = shader_count_sy_producers(nir);
+    const bool can_tight_sy = !s_no_tight_sy_w128 && (sy_producer_count >= 2u);
+    const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
+    struct SkipBinningGuard {
+        explicit SkipBinningGuard(bool skip_bin, bool single_var) {
+            ir3_shader_set_skip_binning(skip_bin);
+            ir3_shader_set_single_variant(single_var);
+        }
+        ~SkipBinningGuard() {
+            ir3_shader_set_skip_binning(false);
+            ir3_shader_set_single_variant(false);
+        }
+    };
+    SkipBinningGuard skip_binning_guard(entry.stage == AirStage::Vertex && !want_binning, !want_binning);
 
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
@@ -11708,7 +13121,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
 
-    const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
     struct ir3_shader_key key{};
     struct ir3_shader_variant *v =
         ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
@@ -11728,13 +13140,16 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     struct ir3_shader_options final_sh_opts = sh_opts;
-    if (spill_retry_nir) {
+    if (eligible_single_on_spill && (spill_retry_nir || w128_retry_nir)) {
         if (v->info.double_threadsize && v->pvtmem_size > 0u) {
+            nir_shader *single_nir = spill_retry_nir
+                ? spill_retry_nir
+                : nir_shader_clone(nullptr, w128_retry_nir);
+            spill_retry_nir = nullptr;
             struct ir3_shader_options single_opts = sh_opts;
             single_opts.api_wavesize = IR3_SINGLE_ONLY;
             single_opts.real_wavesize = IR3_SINGLE_ONLY;
-            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
-            spill_retry_nir = nullptr;
+            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, single_nir, &single_opts);
             if (s2) {
                 struct ir3_shader_variant *v2 =
                     ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
@@ -11755,7 +13170,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     ir3_shader_destroy(s2);
                 }
             }
-        } else {
+        } else if (spill_retry_nir) {
             ralloc_free(spill_retry_nir);
             spill_retry_nir = nullptr;
         }
@@ -12290,14 +13705,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 w128_retry_nir = nullptr;
             }
 
-            if (tight_base_nir && !s_no_tight_sy_w128 &&
+            if (tight_base_nir && can_tight_sy &&
                 (!v->info.double_threadsize || v->info.max_waves < 6)) {
                 struct TightSyGuard {
                     explicit TightSyGuard(int cap) { ir3_sched_set_tight_sy_cap(cap); }
                     ~TightSyGuard() { ir3_sched_set_tight_sy_cap(0); }
                 };
-                const int caps[3] = {12, 6, 4};
-                for (int ci = 0; ci < 3 && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
+                const int caps[2] = {6, 4};
+                const int base_fr = v->info.max_reg;
+                for (int ci = 0; ci < 2 && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
                     nir_shader *attempt_nir = nir_shader_clone(nullptr, tight_base_nir);
                     struct ir3_shader *s_t = nullptr;
                     struct ir3_shader_variant *v_t = nullptr;
@@ -12308,6 +13724,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                             v_t = ir3_shader_get_variant(s_t, &key, false, opts.capture_disasm, nullptr, nullptr);
                         }
                     }
+                    const int got_fr = v_t ? v_t->info.max_reg : base_fr;
                     const bool better_w128 =
                         s_t && v_t && v_t->bin && v_t->info.size > 0 && v_t->info.sizedwords > 0 &&
                         v_t->info.double_threadsize && v_t->pvtmem_size == 0u &&
@@ -12327,8 +13744,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                         shader = s_t;
                         v = v_t;
                         final_sh_opts = dbl_opts;
-                    } else if (s_t) {
-                        ir3_shader_destroy(s_t);
+                    } else {
+                        if (s_t) ir3_shader_destroy(s_t);
+                        if (ci == 0 && got_fr >= base_fr) break;
                     }
                 }
             }
@@ -12499,14 +13917,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                     : (static_cast<int>(vc->info.max_waves) >= static_cast<int>(v->info.max_waves) + 2);
             };
 
-            if (occ_tight_nir && !s_no_tight_sy_w128) {
-                const int caps[3] = {8, 6, 4};
-                for (int ci = 0; ci < 3 && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
+            if (occ_tight_nir && can_tight_sy) {
+                const int caps[2] = {6, 4};
+                const int base_fr = v->info.max_reg;
+                for (int ci = 0; ci < 2 && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
                     nir_shader *attempt_nir =
-                        (ci < 2 || eligible_cs_single_low_occ)
+                        (ci < 1 || eligible_cs_single_low_occ)
                             ? nir_shader_clone(nullptr, occ_tight_nir)
                             : occ_tight_nir;
-                    if (ci == 2 && !eligible_cs_single_low_occ) occ_tight_nir = nullptr;
+                    if (ci == 1 && !eligible_cs_single_low_occ) occ_tight_nir = nullptr;
                     struct ir3_shader *s_t = nullptr;
                     struct ir3_shader_variant *v_t = nullptr;
                     {
@@ -12516,6 +13935,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                             v_t = ir3_shader_get_variant(s_t, &key, false, opts.capture_disasm, nullptr, nullptr);
                         }
                     }
+                    const int got_fr = v_t ? v_t->info.max_reg : base_fr;
                     if (accept_occ_cand(v_t)) {
                         if (s_log_w128 || s_log_licm) {
                             std::fprintf(stderr,
@@ -12531,8 +13951,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                         shader = s_t;
                         v = v_t;
                         final_sh_opts = occ_opts;
-                    } else if (s_t) {
-                        ir3_shader_destroy(s_t);
+                    } else {
+                        if (s_t) ir3_shader_destroy(s_t);
+                        if (ci == 0 && got_fr >= base_fr) break;
                     }
                 }
             }
