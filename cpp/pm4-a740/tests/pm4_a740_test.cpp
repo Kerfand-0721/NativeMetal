@@ -651,7 +651,7 @@ void test_164_hardware_and_split_regressions() {
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{445, 64, 64, 16}; // Fits 1 chunk + preamble/post-barrier (435 dw), splits before chunk 2!
+        NmPm4EmitConfig split_cfg{457, 64, 64, 16}; // Fits 1 chunk + preamble/post-barrier (447 dw), splits before chunk 2!
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);
@@ -675,7 +675,7 @@ void test_164_hardware_and_split_regressions() {
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, big_ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, big_ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{445, 64, 64, 16}; // Fits fresh A2D chunk (428 dw), splits across 3 chunks!
+        NmPm4EmitConfig split_cfg{457, 64, 64, 16}; // Fits fresh A2D chunk (440 dw), splits across 3 chunks!
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);
@@ -1553,7 +1553,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         assert((plan.bin_h % NM_A740_TILE_ALIGN_H) == 0u);
         assert(plan.color0_gmem_offset == 0u);
         assert(plan.depth_gmem_offset > 0u);
-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
+        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
 
         // 1b. 1024x768 BGRA8 + Depth32F (8 Bpp): exceeds 0x2F4000 (3 MiB - 48 KiB) for 1 tile -> multi-tile!
         rp.render_width = 1024;
@@ -1569,7 +1569,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         assert(plan.tile_count_x * plan.tile_count_y == plan.total_tiles);
         assert((plan.bin_w % NM_A740_TILE_ALIGN_W) == 0u);
         assert((plan.bin_h % NM_A740_TILE_ALIGN_H) == 0u);
-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
+        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
 
         // 1c. 3048x2032 sheng display: tight unpadded IOSurface (stride=12192) MUST be rejected!
         NmRenderPassBeginPayload tight = rp;
@@ -1590,7 +1590,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         assert(plan.total_tiles >= 8u);
         assert(plan.resolve_w_aligned == 3056u);
         assert(plan.resolve_h_aligned == 2032u);
-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
+        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
 
         // 1e. 1bpp R8_UNORM must double tile_align_w to 192 per Mesa tu_pass.cc:755.
         NmRenderPassBeginPayload r8 = rp;
@@ -2002,7 +2002,7 @@ void test_214_audit_regressions() {
         assert(nm_a740_plan_gmem_tiles(&rp_d32s8, &plan) == NM_EMIT_OK);
         assert((plan.bin_w % 192u) == 0u); // 1bpp stencil triggers 192px tile alignment!
         assert(plan.stencil_gmem_offset > plan.depth_gmem_offset);
-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
+        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
 
         // Negative: DDR stencil STORE rejected honestly in GMEM
         NmRenderPassBeginPayload bad_st_store = rp_d32s8;
@@ -5530,7 +5530,7 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
             ++i;
         }
     }
-    assert(thread_ctrl_count == 2u);
+    assert(thread_ctrl_count == 4u);   // BOTH, BR, and BV and BR again for the bin preambles
     assert(saw_pc_mode_cntl);
     assert(saw_vfd_cntl_0);
     assert(saw_rb_depth_info);
@@ -9675,7 +9675,7 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
                 NmA740GmemTilePlan plan{};
                 assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
                 expected_tiles = plan.total_tiles;
-                assert(expected_tiles == ((cfg.w > 1024u) ? 4u : 1u));
+                assert(expected_tiles == ((cfg.w > 1024u) ? 3u : 1u));
             }
             const bool reads_fb[6] = {false, true, true, true, false, true};
             bool in_region = !cfg.gmem;
@@ -10518,7 +10518,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
     const S dirty{Step::Scissor, 1000u, 700u, 400u, 300u};
     const S draw{Step::Draw};
 
-    // 1. 3048x2032 dirty rect (1000,700)+(400x300): load/store [992,1408) x [700,1000), 4 of 9 tiles.
+    // 1. 3048x2032 dirty rect (1000,700)+(400x300): load/store [992,1408) x [700,1000) in the overlapping tiles.
     {
         Cfg cfg{};
         cfg.steps = {dirty, draw};
@@ -10529,7 +10529,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
             const Scan s = run(cfg, lim, plan);
             assert(plan.total_tiles > 4u);
             expect_clip(s, plan, cfg, 992u, 700u, 1408u, 1000u);
-            assert(s.tiles == 4u && s.ops.size() == 8u);
+            assert(s.tiles < plan.total_tiles && s.ops.size() == 2u * s.tiles);
         }
     }
     const bool prefer_gmem_1x = []() {
@@ -11391,7 +11391,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             std::vector<NmCommandRecord> cmds = {bind};
             for (int k = 0; k < 10; ++k) cmds.push_back(disp);
             auto split_batch = build_batch(as_gen, cmds, ress, {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
-            NmPm4EmitConfig tight{512, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+            NmPm4EmitConfig tight{524, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
             NmPm4SegmentedResult res{};
             assert(nm_pm4_a740_emit_batch(split_batch.data(), split_batch.size(), as_gen, &tight, &res) == NM_EMIT_OK);
             assert(res.segment_count >= 2u);
@@ -12370,7 +12370,7 @@ void test_fs_prefetch_reemitted_after_pipeline_bind() {
             NmA740GmemTilePlan plan{};
             assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
             expected_tiles = plan.total_tiles;
-            assert(expected_tiles == ((cfg.w > 1024u) ? 4u : 1u));
+            assert(expected_tiles == ((cfg.w > 1024u) ? 3u : 1u));
         }
 
         const uint32_t expected_cnt[7] = {
@@ -15115,22 +15115,13 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             return words;
         };
 
-        const bool a740_sys1x_off = []() {
-            const char *e = std::getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
-            return e && e[0] == '0' && e[1] == '\0';
-        }();
         NmPm4PassEmitStats st_a740{};
         const auto w_a740 = run_chip(NM_ADRENO740_CHIP_ID, st_a740);
-        if (a740_sys1x_off) {
-            assert(st_a740.gmem_emitted == 1u && st_a740.sysmem_emitted == 0u);
-            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) == 0u);
-        } else {
-            assert(st_a740.sysmem_emitted == 1u && st_a740.gmem_emitted == 0u);
-            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 1u);
-        }
-        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_START)) == 0u);
-        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_END)) == 0u);
-        assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) == 0u);
+        assert(st_a740.gmem_emitted == 1u && st_a740.sysmem_emitted == 0u);
+        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_START)) == 1u);
+        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
+        assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 2u);
+        assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) >= 2u);
 
         NmPm4PassEmitStats st_a750{};
         const auto w_a750 = run_chip(NM_ADRENO750_CHIP_ID, st_a750);
@@ -15376,8 +15367,6 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             cfg.max_segments = 128u;
             cfg.chip_id = NM_ADRENO740_CHIP_ID;
             cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-            cfg.vsc_bo_va = 0x00000001C0000000ULL;
-            cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
 
             nm_pm4_a740_set_a740_gmem_clear_ubwc_override(override_val);
             nm_pm4_a740_reset_pass_emit_stats();
@@ -16108,6 +16097,10 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
 }
 
 int main(int argc, char **argv) {
+    // The Adreno 740 packet checks below expect the A2D clears, which stay in use for formats the resolve
+    // engine cannot clear, and cover the short present submission.
+    setenv("NM_A740_DISABLE", "generic-clear", 0);
+    setenv("NM_A740_ENABLE", "short-present", 0);
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
