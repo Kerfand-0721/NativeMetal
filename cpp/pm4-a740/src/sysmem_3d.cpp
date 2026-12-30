@@ -750,6 +750,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                                                bool raster_order_feedback,
                                                const NmRenderPassAttachmentDesc *sep_stencil,
                                                bool pass_has_draws) {
+    IbWriter::DebugStage debug_stage(writer, 's', "sbegin");
     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);

@@ -48,7 +48,7 @@ extern thread_local bool t_debug_binning;   // the draws of a binning pass are b
 struct DebugEdit { bool any; std::array<uint8_t, 65536> reg; std::array<uint8_t, 256> op; std::array<uint32_t, 65536> val; };
 const DebugEdit *debug_edit(uint32_t kind);
 // NM_A740_TILE: comma list of <b|e|v|x><w|s><n>; in the tile begin or end, or the binning begin or end, wait before or leave out the n-th packet.
-struct DebugTile { bool any; std::array<uint8_t, 256> act[4]; static uint32_t stage(char c) { return c == 'e' ? 1u : c == 'v' ? 2u : c == 'x' ? 3u : 0u; } };
+struct DebugTile { bool any; std::array<uint8_t, 256> act[8]; static uint32_t stage(char c) { const char *k = "bevxpqs", *f = std::strchr(k, c); return f ? static_cast<uint32_t>(f - k) : 7u; } };
 const DebugTile &debug_tile();
 void debug_dump(const char *tag, const uint32_t *w, size_t n);
 
@@ -761,7 +761,7 @@ public:
         if (a == 'w') debug_wait();
         return a == 's';
     }
-    void set_debug_edit(uint32_t kind) { debug_edit_ = debug_edit(kind); }
+    void set_debug_edit(uint32_t kind) { debug_edit_ = debug_edit(kind); if (!debug_edit_ && limits_.emit_ib1_preamble) debug_edit_ = debug_edit(4u); }
     const DebugEdit *debug_edits() const { return debug_edit_; }
     void debug_wait() {
         if (claim_ib1_words(1u) == NM_EMIT_OK) *alloc_words(1u) = pm4_pkt7_hdr(0x26u, 0u);

@@ -3025,7 +3025,7 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
         if (st != NM_EMIT_OK) return st;
     }
     if (limits_.emit_ib1_preamble) {
-        debug_dump("ib", batch_.words.data(), batch_.words.size());
+        debug_dump("ib", direct_words_ ? direct_words_ : batch_.words.data(), word_count());
         debug_dump("patch", reinterpret_cast<const uint32_t *>(batch_.ib2_patches.data()), batch_.ib2_patches.size() * sizeof(NmPm4Ib2Patch) / 4u);
     }
     out = std::move(batch_);

@@ -1700,6 +1700,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      bool skip_ccu_setup,
                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                      bool concurrent_bin) {
+    IbWriter::DebugStage debug_stage(writer, 'p', "pbegin");
     writer.reset_sysmem_mrt_dirty_mask();
     writer.invalidate_sysmem_fast_chain();
     NmEmitStatus st = NM_EMIT_OK;
@@ -3640,6 +3641,7 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+    IbWriter::DebugStage debug_stage(writer, 'q', "pend");
     BarrierOriginScope origin(writer, NmBarrierOrigin::GmemPass);
     // 1+2. Clean all dirty caches (CCU color/depth + A7XX resolve/blit + A750 CACHE_CLEAN) ->
     //      CP_WAIT_MEM_WRITES + WFI -> invalidate CCU & UCHE -> WFI, updating IbWriter barrier

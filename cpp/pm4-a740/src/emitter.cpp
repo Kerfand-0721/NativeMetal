@@ -1600,6 +1600,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         hdr.command_count == 1 &&
         commands[0].opcode == NM_CMD_PRESENT_SCANOUT;
     IbWriter writer(limits, std::move(out), present_only);
+    writer.set_debug_edit(~0u);
     if (direct_ring && direct_ring->ring_cpu_ptr &&
         (reinterpret_cast<uintptr_t>(direct_ring->ring_cpu_ptr) & 63u) == 0u &&
         direct_ring->ring_capacity_bytes >= 4096u) {
@@ -12223,11 +12224,11 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
 
 extern "C++" { namespace nm::pm4 {
 const DebugEdit *debug_edit(uint32_t kind) {
-    if (kind > 3u) return nullptr;
-    static const std::array<DebugEdit *, 4> t = [] {
-        std::array<DebugEdit *, 4> a{};
-        const char *names[4] = {"NM_A740_BODY", "NM_A740_BIN", "NM_A740_PSO", "NM_A740_BPSO"};
-        for (uint32_t k = 0u; k < 4u; ++k) {
+    if (kind > 4u) return nullptr;
+    static const std::array<DebugEdit *, 5> t = [] {
+        std::array<DebugEdit *, 5> a{};
+        const char *names[5] = {"NM_A740_BODY", "NM_A740_BIN", "NM_A740_PSO", "NM_A740_BPSO", "NM_A740_ALL"};
+        for (uint32_t k = 0u; k < 5u; ++k) {
             const char *p = std::getenv(names[k]);
             if (!p || !*p) continue;
             auto *d = a[k] = new DebugEdit{}; d->any = true;
