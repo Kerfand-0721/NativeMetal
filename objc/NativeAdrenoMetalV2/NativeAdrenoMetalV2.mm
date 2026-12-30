@@ -3975,6 +3975,51 @@ struct NMV2DirectAccessRecord {
     NMV2PhysRange range;
     NmV2ResourceInfo token;
     BOOL isWrite;
+    // One-based hash-chain link for the active batch's direct-access index.
+    uint16_t hashNext = 0;
+};
+
+// Side hash index for misses in the 4-entry recent direct-access MRU cache.
+// Preserves vector scan order within each bucket so range coalescing is identical.
+struct NMV2DirectIndex {
+    struct Chain { uint16_t first, last, count; };
+    Chain chains[64];
+    uint16_t indexed, dense;
+
+    static inline unsigned bucket(const NmV2ResourceInfo &token, const NMV2PhysRange &range) {
+        uint64_t h = (token.token_id ^ range.fallbackSurfPtr) * 0x9e3779b97f4a7c15ULL;
+        h += (uint64_t)range.iosurfaceId * 0xd6e8feb86659fd93ULL;
+        return (unsigned)(h >> 58);
+    }
+
+    __attribute__((noinline)) void extend(std::vector<NMV2DirectAccessRecord> &records) {
+        if (!indexed) {
+            memset(chains, 0, sizeof(chains));
+            dense = 0;
+        }
+        while (indexed < records.size()) {
+            NMV2DirectAccessRecord &d = records[indexed];
+            Chain &c = chains[bucket(d.token, d.range)];
+            d.hashNext = 0;
+            ++indexed;
+            if (c.first) records[c.last - 1].hashNext = indexed;
+            else c.first = indexed;
+            c.last = indexed;
+            if (++c.count == indexed) dense = indexed;
+        }
+    }
+
+    const Chain *lookup(std::vector<NMV2DirectAccessRecord> &records,
+                        const NmV2ResourceInfo &token, const NMV2PhysRange &range) {
+        const size_t n = records.size();
+        if (n < 12 || n > UINT16_MAX || (indexed && dense == n)) return nullptr;
+        if (indexed != n) {
+            extend(records);
+            if (dense == n) return nullptr;
+        }
+        const Chain &c = chains[bucket(token, range)];
+        return c.count * 3u > indexed ? nullptr : &c;
+    }
 };
 
 struct NMV2InFlightDirectLease {
@@ -14574,6 +14619,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
     std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
     size_t _lastDirectAccIdx[4];
+    NMV2DirectIndex _directAccIndex;
     NSMutableArray<NMV2DeferredUboCopy *> *_curBatchDeferredUboCopies; // #510 P1 #4/#5: submit-time UBO copies
     NSMutableArray<NMV2DeferredUboCopy *> *_commitTimeUboCopies; // unaligned UBO slices filled at -commit
     std::vector<NMV2CommitTimeTpPtrPatch> _commitTimeTpPtrPatches; // promoted Tier-2 argbuf TP L1 descriptors filled at -commit
@@ -14583,7 +14629,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
     NSMutableArray *_retainedObjects;
-    uintptr_t _retainedRecent[256];
+    uintptr_t _retainedRecent[512];
     id _videoLease;
     BOOL _hasMultiPlaneSurface;
     BOOL _inlineSafeWaitsAtCommit;
@@ -15000,7 +15046,7 @@ static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *c
                                         __unsafe_unretained id obj) {
     if (!cb || !obj) return;
     const uintptr_t p = (uintptr_t)(__bridge const void *)obj;
-    const size_t idx = ((p >> 4) ^ (p >> 12)) & 255u;
+    const size_t idx = ((p >> 4) ^ (p >> 12)) & 511u;
     if (__builtin_expect(cb->_retainedRecent[idx] == p, 1)) return;
     cb->_retainedRecent[idx] = p;
     [cb->_retainedObjects addObject:obj];
@@ -25854,7 +25900,17 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_stitchReturnType = src->_stitchReturnType;
         fn->_airReflectionArguments = src->_airReflectionArguments;
         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
+#if NM_V2_HAS_AIR_COMPILER
+        if (src->_binningVariant) {
+            fn->_binningVariant = src->_binningVariant;
+            fn->_binningVariantAttempted = YES;
+        }
+#endif
     }
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
     fn->_ir3Bytecode = src->_ir3Bytecode;
     fn->_immWordsData = src->_immWordsData;
     fn->_immConstOffsetVec4 = src->_immConstOffsetVec4;
@@ -27925,6 +27981,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                 uint32_t candDraws = 0u, candDispatches = 0u;
                 NMV2_LOCK(cand) {
                     candDirect.swap(cand->_curBatchDirectAccesses);
+                    cand->_directAccIndex.indexed = 0;
                     candDirty.swap(cand->_sharedArenaDirtyBos);
                     candHasGpu = cand->_hasGpuCommands;
                     candDraws = cand->_diagDrawCount;
@@ -28039,6 +28096,7 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
     cb->_lastDirectAccIdx[1] = SIZE_MAX;
     cb->_lastDirectAccIdx[2] = SIZE_MAX;
     cb->_lastDirectAccIdx[3] = SIZE_MAX;
+    cb->_directAccIndex.indexed = 0;
     cb->_waitCond = [[NSCondition alloc] init];
     cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
     cb->_directWaitState.store(0u, std::memory_order_relaxed);
@@ -28784,6 +28842,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         if (!_curBatchDirectAccesses.empty()) {
             seg->_directAccesses.swap(_curBatchDirectAccesses);
             _curBatchDirectAccesses.clear();
+            _directAccIndex.indexed = 0;
             _lastDirectAccIdx[0] = SIZE_MAX;
             _lastDirectAccIdx[1] = SIZE_MAX;
             _lastDirectAccIdx[2] = SIZE_MAX;
@@ -28973,12 +29032,22 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
                     }
                     if (hitIdx == SIZE_MAX) {
                         const size_t n = _curBatchDirectAccesses.size();
-                        for (size_t i = 0; i < n; ++i) {
-                            if (i == _lastDirectAccIdx[0] || i == _lastDirectAccIdx[1] ||
-                                i == _lastDirectAccIdx[2] || i == _lastDirectAccIdx[3]) continue;
-                            if (tryMergeAt(i, a)) {
-                                hitIdx = i;
-                                break;
+                        if (const auto *chain = _directAccIndex.lookup(_curBatchDirectAccesses, a.directToken, a.range)) {
+                            for (uint16_t pos = chain->first;
+                                 pos; pos = _curBatchDirectAccesses[pos - 1].hashNext) {
+                                if (tryMergeAt(pos - 1, a)) {
+                                    hitIdx = pos - 1;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (size_t i = 0; i < n; ++i) {
+                                if (i == _lastDirectAccIdx[0] || i == _lastDirectAccIdx[1] ||
+                                    i == _lastDirectAccIdx[2] || i == _lastDirectAccIdx[3]) continue;
+                                if (tryMergeAt(i, a)) {
+                                    hitIdx = i;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -30671,6 +30740,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             [_curBatchShadowSyncs removeAllObjects];
             _curBatchDirectAccesses.clear();
+            _directAccIndex.indexed = 0;
             _curBatchDeferredUboCopies = nil;
         }
     } else if (!st || !st->_dev || !_batch) {
@@ -30687,6 +30757,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             [_curBatchShadowSyncs removeAllObjects];
             _curBatchDirectAccesses.clear();
+            _directAccIndex.indexed = 0;
             _curBatchDeferredUboCopies = nil;
         }
     } else {
@@ -30785,6 +30856,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             [_curBatchShadowSyncs removeAllObjects];
             _curBatchDirectAccesses.clear();
+            _directAccIndex.indexed = 0;
             _curBatchDeferredUboCopies = nil;
             _kernelEndTime = tSched;
             _gpuStartTime = tSched;

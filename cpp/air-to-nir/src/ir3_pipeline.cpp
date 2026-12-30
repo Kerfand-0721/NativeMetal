@@ -12089,12 +12089,195 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                                    pa->src[1].swizzle[0] == 0u) {
                             other = pa->src[1].src.ssa;
                         }
-                        if (!other || !list_is_singular(&other->uses)) continue;
+                        if (!other) continue;
                         nir_instr *oi = nir_def_instr(other);
                         if (!oi || oi->block != blk || oi->type != nir_instr_type_alu) continue;
                         nir_alu_instr *oa = nir_instr_as_alu(oi);
+                        // Fold chained constant multiplies: fmul(fmul(x, c0), c1) -> fmul(x, c0*c1).
+                        if (oa->op == nir_op_fmul && !nir_alu_instr_is_exact(oa) &&
+                            oa->def.bit_size == 32u && oa->def.num_components == 1u) {
+                            float c0 = 0.0f;
+                            nir_def *x = nullptr;
+                            uint8_t x_swiz = 0u;
+                            if (get_f32_const(oa->src[1].src.ssa, oa->src[1].swizzle[0], c0)) {
+                                x = oa->src[0].src.ssa;
+                                x_swiz = oa->src[0].swizzle[0];
+                            } else if (get_f32_const(oa->src[0].src.ssa, oa->src[0].swizzle[0], c0)) {
+                                x = oa->src[1].src.ssa;
+                                x_swiz = oa->src[1].swizzle[0];
+                            }
+                            if (x && std::isfinite(c0 * c1)) {
+                                b.cursor = nir_before_instr(&pa->instr);
+                                b.fp_math_ctrl = nir_fp_fast_math;
+                                if (x_swiz != 0u || x->num_components != 1u) {
+                                    x = nir_channel(&b, x, x_swiz);
+                                }
+                                nir_def_replace(&pa->def, nir_fmul(&b, x, nir_imm_float(&b, c0 * c1)));
+                                pre_changed = true;
+                                impl_progress = true;
+                                continue;
+                            }
+                        }
+                        // Fold constant scale through clamp/fmin/fmax:
+                        //   fmul(fmin/fmax(fmul(x, c0), b), c1) -> fmin/fmax(fmul(x, c0*c1), b*c1)
+                        //   (flipping fmin <-> fmax when c1 < 0; handles GELU clamp(0.797885*u, -8, 8)*-2.88539!).
+                        if ((oa->op == nir_op_fmin || oa->op == nir_op_fmax) &&
+                            !nir_alu_instr_is_exact(oa) && list_is_singular(&other->uses) &&
+                            oa->def.bit_size == 32u && oa->def.num_components == 1u &&
+                            c1 != 0.0f && std::isfinite(c1)) {
+                            auto unwrap_clamp = [&](nir_alu_instr *outer_mm, nir_def *&out_x, uint8_t &out_swiz,
+                                                    float &out_c0, nir_op &out_op1, float &out_b1,
+                                                    bool &has_inner, nir_op &out_op2, float &out_b2) -> bool {
+                                auto split_mm = [&](nir_alu_instr *mm, nir_def *&v, float &bnd) -> bool {
+                                    if (get_f32_const(mm->src[1].src.ssa, mm->src[1].swizzle[0], bnd) &&
+                                        mm->src[0].swizzle[0] == 0u) {
+                                        v = mm->src[0].src.ssa;
+                                        return true;
+                                    }
+                                    if (get_f32_const(mm->src[0].src.ssa, mm->src[0].swizzle[0], bnd) &&
+                                        mm->src[1].swizzle[0] == 0u) {
+                                        v = mm->src[1].src.ssa;
+                                        return true;
+                                    }
+                                    return false;
+                                };
+                                nir_def *mid = nullptr;
+                                if (!split_mm(outer_mm, mid, out_b1) || !mid || !list_is_singular(&mid->uses)) return false;
+                                out_op1 = outer_mm->op;
+                                has_inner = false;
+                                nir_instr *mi = nir_def_instr(mid);
+                                if (!mi || mi->block != blk || mi->type != nir_instr_type_alu) return false;
+                                nir_alu_instr *ma = nir_instr_as_alu(mi);
+                                if ((ma->op == nir_op_fmin || ma->op == nir_op_fmax) &&
+                                    !nir_alu_instr_is_exact(ma) &&
+                                    ma->def.bit_size == 32u && ma->def.num_components == 1u) {
+                                    nir_def *inner = nullptr;
+                                    if (!split_mm(ma, inner, out_b2) || !inner || !list_is_singular(&inner->uses)) return false;
+                                    out_op2 = ma->op;
+                                    has_inner = true;
+                                    mi = nir_def_instr(inner);
+                                    if (!mi || mi->block != blk || mi->type != nir_instr_type_alu) return false;
+                                    ma = nir_instr_as_alu(mi);
+                                }
+                                if (ma->op != nir_op_fmul || nir_alu_instr_is_exact(ma) ||
+                                    ma->def.bit_size != 32u || ma->def.num_components != 1u) return false;
+                                if (get_f32_const(ma->src[1].src.ssa, ma->src[1].swizzle[0], out_c0)) {
+                                    out_x = ma->src[0].src.ssa;
+                                    out_swiz = ma->src[0].swizzle[0];
+                                    return true;
+                                }
+                                if (get_f32_const(ma->src[0].src.ssa, ma->src[0].swizzle[0], out_c0)) {
+                                    out_x = ma->src[1].src.ssa;
+                                    out_swiz = ma->src[1].swizzle[0];
+                                    return true;
+                                }
+                                return false;
+                            };
+                            nir_def *x = nullptr;
+                            uint8_t x_swiz = 0u;
+                            float c0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+                            nir_op op1 = nir_op_fmin, op2 = nir_op_fmax;
+                            bool has_inner = false;
+                            if (unwrap_clamp(oa, x, x_swiz, c0, op1, b1, has_inner, op2, b2) &&
+                                std::isfinite(c0 * c1) && std::isfinite(b1 * c1) &&
+                                (!has_inner || std::isfinite(b2 * c1))) {
+                                b.cursor = nir_before_instr(&pa->instr);
+                                b.fp_math_ctrl = nir_fp_fast_math;
+                                if (x_swiz != 0u || x->num_components != 1u) {
+                                    x = nir_channel(&b, x, x_swiz);
+                                }
+                                auto flip_op = [c1](nir_op o) -> nir_op {
+                                    if (c1 > 0.0f) return o;
+                                    return (o == nir_op_fmin) ? nir_op_fmax : nir_op_fmin;
+                                };
+                                nir_def *cur = nir_fmul(&b, x, nir_imm_float(&b, c0 * c1));
+                                if (has_inner) {
+                                    cur = (flip_op(op2) == nir_op_fmin)
+                                        ? nir_fmin(&b, cur, nir_imm_float(&b, b2 * c1))
+                                        : nir_fmax(&b, cur, nir_imm_float(&b, b2 * c1));
+                                }
+                                cur = (flip_op(op1) == nir_op_fmin)
+                                    ? nir_fmin(&b, cur, nir_imm_float(&b, b1 * c1))
+                                    : nir_fmax(&b, cur, nir_imm_float(&b, b1 * c1));
+                                nir_def_replace(&pa->def, cur);
+                                // Remove dead clamp + inner fmul so `list_is_singular` is exact for cubic fold.
+                                nir_instr *dead_outer = &oa->instr;
+                                nir_def *dead_mid_def = has_inner
+                                    ? (get_f32_const(oa->src[1].src.ssa, oa->src[1].swizzle[0], b1)
+                                           ? oa->src[0].src.ssa : oa->src[1].src.ssa)
+                                    : nullptr;
+                                nir_instr *dead_inner_mm = dead_mid_def ? nir_def_instr(dead_mid_def) : nullptr;
+                                nir_alu_instr *inner_src_mm = has_inner
+                                    ? nir_instr_as_alu(dead_inner_mm) : oa;
+                                float dummy_b = 0.0f;
+                                nir_def *dead_mul_def = get_f32_const(inner_src_mm->src[1].src.ssa,
+                                                                      inner_src_mm->src[1].swizzle[0], dummy_b)
+                                    ? inner_src_mm->src[0].src.ssa : inner_src_mm->src[1].src.ssa;
+                                nir_instr *dead_mul = dead_mul_def ? nir_def_instr(dead_mul_def) : nullptr;
+                                nir_instr_remove(dead_outer);
+                                if (dead_inner_mm) nir_instr_remove(dead_inner_mm);
+                                if (dead_mul && list_is_empty(&dead_mul_def->uses)) nir_instr_remove(dead_mul);
+                                pre_changed = true;
+                                impl_progress = true;
+                                continue;
+                            }
+                        }
+                        if (!list_is_singular(&other->uses)) continue;
                         if (oa->op == nir_op_fadd && !nir_alu_instr_is_exact(oa) &&
                             oa->def.bit_size == 32u && oa->def.num_components == 1u) {
+                            // Factor GELU-style odd cubic only after clamp-scale folding (pre_iter >= 1)
+                            // so `clamp(0.797885*(x+0.044715*x^3), -8, 8) * -2.88539` merges both constants first!
+                            if (pre_iter >= 1 && oa->src[0].swizzle[0] == 0u && oa->src[1].swizzle[0] == 0u) {
+                                auto match_cubic_x = [&](nir_def *term, nir_def *x, float &out_a) -> bool {
+                                    nir_instr *ti = nir_def_instr(term);
+                                    if (!ti || ti->block != blk || ti->type != nir_instr_type_alu) return false;
+                                    nir_alu_instr *m3 = nir_instr_as_alu(ti);
+                                    if (m3->op != nir_op_fmul || nir_alu_instr_is_exact(m3) ||
+                                        m3->def.bit_size != 32u || m3->def.num_components != 1u ||
+                                        m3->src[0].swizzle[0] != 0u || m3->src[1].swizzle[0] != 0u) return false;
+                                    nir_def *rem2 = (m3->src[0].src.ssa == x) ? m3->src[1].src.ssa
+                                                  : (m3->src[1].src.ssa == x) ? m3->src[0].src.ssa : nullptr;
+                                    if (!rem2) return false;
+                                    nir_instr *t2 = nir_def_instr(rem2);
+                                    if (!t2 || t2->block != blk || t2->type != nir_instr_type_alu) return false;
+                                    nir_alu_instr *m2 = nir_instr_as_alu(t2);
+                                    if (m2->op != nir_op_fmul || nir_alu_instr_is_exact(m2) ||
+                                        m2->def.bit_size != 32u || m2->def.num_components != 1u ||
+                                        m2->src[0].swizzle[0] != 0u || m2->src[1].swizzle[0] != 0u) return false;
+                                    nir_def *rem1 = (m2->src[0].src.ssa == x) ? m2->src[1].src.ssa
+                                                  : (m2->src[1].src.ssa == x) ? m2->src[0].src.ssa : nullptr;
+                                    if (!rem1) return false;
+                                    nir_instr *t1 = nir_def_instr(rem1);
+                                    if (!t1 || t1->block != blk || t1->type != nir_instr_type_alu) return false;
+                                    nir_alu_instr *m1 = nir_instr_as_alu(t1);
+                                    if (m1->op != nir_op_fmul || nir_alu_instr_is_exact(m1) ||
+                                        m1->def.bit_size != 32u || m1->def.num_components != 1u) return false;
+                                    if (m1->src[0].src.ssa == x && m1->src[0].swizzle[0] == 0u &&
+                                        get_f32_const(m1->src[1].src.ssa, m1->src[1].swizzle[0], out_a)) return true;
+                                    if (m1->src[1].src.ssa == x && m1->src[1].swizzle[0] == 0u &&
+                                        get_f32_const(m1->src[0].src.ssa, m1->src[0].swizzle[0], out_a)) return true;
+                                    return false;
+                                };
+                                float a_coef = 0.0f;
+                                nir_def *cx = nullptr;
+                                if (match_cubic_x(oa->src[0].src.ssa, oa->src[1].src.ssa, a_coef)) {
+                                    cx = oa->src[1].src.ssa;
+                                } else if (match_cubic_x(oa->src[1].src.ssa, oa->src[0].src.ssa, a_coef)) {
+                                    cx = oa->src[0].src.ssa;
+                                }
+                                if (cx && std::isfinite(a_coef * c1)) {
+                                    b.cursor = nir_before_instr(&pa->instr);
+                                    b.fp_math_ctrl = nir_fp_fast_math;
+                                    nir_def *x2 = nir_fmul(&b, cx, cx);
+                                    nir_def *poly = nir_fmad(&b, x2, nir_imm_float(&b, a_coef * c1),
+                                                             nir_imm_float(&b, c1));
+                                    nir_def_replace(&pa->def, nir_fmul(&b, cx, poly));
+                                    nir_instr_remove(&oa->instr);
+                                    pre_changed = true;
+                                    impl_progress = true;
+                                    continue;
+                                }
+                            }
                             float c0 = 0.0f;
                             nir_def *x = nullptr;
                             if (get_f32_const(oa->src[1].src.ssa, oa->src[1].swizzle[0], c0) &&
@@ -12110,6 +12293,8 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                                 nir_def *res = nir_fadd(&b, nir_fmul(&b, x, nir_imm_float(&b, c1)),
                                                         nir_imm_float(&b, c0 * c1));
                                 nir_def_replace(&pa->def, res);
+                                // Immediately remove dead `oa` so `list_is_singular(&x->uses)` is exact!
+                                nir_instr_remove(&oa->instr);
                                 pre_changed = true;
                                 impl_progress = true;
                                 continue;
@@ -12117,7 +12302,7 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                         }
                     }
                 }
-                if (!pre_changed) break;
+                if (!pre_changed && pre_iter >= 1) break;
             }
 
             nir_foreach_instr_safe (instr, blk) {
@@ -12185,21 +12370,21 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                 //  1B) fmad/fmul(fmul(v, c3), affine(x, c1, c2), [c4]) -> fmad/fmul(v, affine(x, c1*c3, c2*c3), [c4])
                 //  1C) fmul/fmad(fmul(p, k1), fmul(q, k2), [c4]) where k1*k2 == 1.0 -> fmul/fmad(p, q, [c4])
                 //      (cancels `0.5 * x * (2.0 * rcp(...))` in GELU/Swish!)
-                auto match_mul_const = [&](nir_def *d, nir_def *&out_v, float &out_k) -> bool {
+                auto match_mul_const = [&](nir_def *d, nir_def *&out_v, uint8_t &out_swiz, float &out_k) -> bool {
                     if (!d || d->bit_size != 32u || d->num_components != 1u) return false;
                     nir_instr *mi = nir_def_instr(d);
                     if (!mi || mi->block != blk || mi->type != nir_instr_type_alu) return false;
                     nir_alu_instr *ma = nir_instr_as_alu(mi);
                     if (ma->op != nir_op_fmul || nir_alu_instr_is_exact(ma) ||
                         ma->def.bit_size != 32u || ma->def.num_components != 1u) return false;
-                    if (get_f32_const(ma->src[1].src.ssa, ma->src[1].swizzle[0], out_k) &&
-                        ma->src[0].swizzle[0] == 0u && ma->src[0].src.ssa->num_components == 1u) {
+                    if (get_f32_const(ma->src[1].src.ssa, ma->src[1].swizzle[0], out_k)) {
                         out_v = ma->src[0].src.ssa;
+                        out_swiz = ma->src[0].swizzle[0];
                         return true;
                     }
-                    if (get_f32_const(ma->src[0].src.ssa, ma->src[0].swizzle[0], out_k) &&
-                        ma->src[1].swizzle[0] == 0u && ma->src[1].src.ssa->num_components == 1u) {
+                    if (get_f32_const(ma->src[0].src.ssa, ma->src[0].swizzle[0], out_k)) {
                         out_v = ma->src[1].src.ssa;
+                        out_swiz = ma->src[1].swizzle[0];
                         return true;
                     }
                     return false;
@@ -12208,12 +12393,15 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                 if ((a->op == nir_op_fmul || a->op == nir_op_fmad || a->op == nir_op_ffma) &&
                     a->src[0].swizzle[0] == 0u && a->src[1].swizzle[0] == 0u) {
                     nir_def *p = nullptr, *q = nullptr;
+                    uint8_t p_swiz = 0u, q_swiz = 0u;
                     float k1 = 0.0f, k2 = 0.0f;
-                    if (match_mul_const(a->src[0].src.ssa, p, k1) &&
-                        match_mul_const(a->src[1].src.ssa, q, k2) &&
+                    if (match_mul_const(a->src[0].src.ssa, p, p_swiz, k1) &&
+                        match_mul_const(a->src[1].src.ssa, q, q_swiz, k2) &&
                         std::fabs(k1 * k2 - 1.0f) <= 1e-6f) {
                         b.cursor = nir_before_instr(&a->instr);
                         b.fp_math_ctrl = nir_fp_fast_math;
+                        if (p_swiz != 0u || p->num_components != 1u) p = nir_channel(&b, p, p_swiz);
+                        if (q_swiz != 0u || q->num_components != 1u) q = nir_channel(&b, q, q_swiz);
                         nir_def *res = nullptr;
                         if (a->op == nir_op_fmul) {
                             res = nir_fmul(&b, p, q);
@@ -12233,9 +12421,10 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
 
                 if (a->op == nir_op_fmul || a->op == nir_op_fmad || a->op == nir_op_ffma) {
                     nir_def *v = nullptr, *aff_x = nullptr;
+                    uint8_t v_swiz = 0u;
                     float c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
                     bool matched = false;
-                    // Form 1A: fmul/fmad(fmul(v, affine), c3, [c4])
+                    // Form 1A: fmul/fmad(fmul(v[.swiz], affine), c3, [c4])
                     nir_def *prod_def = nullptr;
                     if (get_f32_const(a->src[1].src.ssa, a->src[1].swizzle[0], c3) &&
                         a->src[0].swizzle[0] == 0u) {
@@ -12249,26 +12438,85 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                         if (pi && pi->block == blk && pi->type == nir_instr_type_alu) {
                             nir_alu_instr *pm = nir_instr_as_alu(pi);
                             if (pm->op == nir_op_fmul && !nir_alu_instr_is_exact(pm) &&
-                                pm->def.bit_size == 32u && pm->def.num_components == 1u &&
-                                pm->src[0].swizzle[0] == 0u && pm->src[1].swizzle[0] == 0u) {
-                                if (match_affine_const(pm->src[1].src.ssa, aff_x, c1, c2)) {
+                                pm->def.bit_size == 32u && pm->def.num_components == 1u) {
+                                if (pm->src[1].swizzle[0] == 0u &&
+                                    match_affine_const(pm->src[1].src.ssa, aff_x, c1, c2)) {
                                     v = pm->src[0].src.ssa;
+                                    v_swiz = pm->src[0].swizzle[0];
                                     matched = true;
-                                } else if (match_affine_const(pm->src[0].src.ssa, aff_x, c1, c2)) {
+                                } else if (pm->src[0].swizzle[0] == 0u &&
+                                           match_affine_const(pm->src[0].src.ssa, aff_x, c1, c2)) {
                                     v = pm->src[1].src.ssa;
+                                    v_swiz = pm->src[1].swizzle[0];
                                     matched = true;
+                                }
+                            } else if ((pm->op == nir_op_fmad || pm->op == nir_op_ffma) &&
+                                       !nir_alu_instr_is_exact(pm) &&
+                                       pm->def.bit_size == 32u && pm->def.num_components == 1u) {
+                                // Form 1A': fmad(fmad(v, affine(x, c1, c2), b_const), c3, c4)
+                                //        -> fmad(v, affine(x, c1*c3, c2*c3), b_const*c3 + c4)
+                                float b_const = 0.0f;
+                                if (get_f32_const(pm->src[2].src.ssa, pm->src[2].swizzle[0], b_const)) {
+                                    nir_def *cand_v = nullptr;
+                                    uint8_t cand_swiz = 0u;
+                                    bool ok_aff = false;
+                                    if (pm->src[1].swizzle[0] == 0u &&
+                                        match_affine_const(pm->src[1].src.ssa, aff_x, c1, c2)) {
+                                        cand_v = pm->src[0].src.ssa;
+                                        cand_swiz = pm->src[0].swizzle[0];
+                                        ok_aff = true;
+                                    } else if (pm->src[0].swizzle[0] == 0u &&
+                                               match_affine_const(pm->src[0].src.ssa, aff_x, c1, c2)) {
+                                        cand_v = pm->src[1].src.ssa;
+                                        cand_swiz = pm->src[1].swizzle[0];
+                                        ok_aff = true;
+                                    }
+                                    if (ok_aff && cand_v && aff_x &&
+                                        std::isfinite(c1 * c3) && std::isfinite(c2 * c3) &&
+                                        std::isfinite(b_const * c3)) {
+                                        b.cursor = nir_before_instr(&a->instr);
+                                        b.fp_math_ctrl = nir_fp_fast_math;
+                                        if (cand_swiz != 0u || cand_v->num_components != 1u) {
+                                            cand_v = nir_channel(&b, cand_v, cand_swiz);
+                                        }
+                                        nir_def *new_scale = nir_fadd(
+                                            &b, nir_fmul(&b, aff_x, nir_imm_float(&b, c1 * c3)),
+                                            nir_imm_float(&b, c2 * c3));
+                                        nir_def *bias = nullptr;
+                                        if (a->op == nir_op_fmul) {
+                                            bias = nir_imm_float(&b, b_const * c3);
+                                        } else {
+                                            float c4_const = 0.0f;
+                                            if (get_f32_const(a->src[2].src.ssa, a->src[2].swizzle[0], c4_const) &&
+                                                std::isfinite(b_const * c3 + c4_const)) {
+                                                bias = nir_imm_float(&b, b_const * c3 + c4_const);
+                                            } else {
+                                                nir_def *c4 = a->src[2].src.ssa;
+                                                if (a->src[2].swizzle[0] != 0u || c4->num_components != 1u) {
+                                                    c4 = nir_channel(&b, c4, a->src[2].swizzle[0]);
+                                                }
+                                                bias = nir_fadd(&b, c4, nir_imm_float(&b, b_const * c3));
+                                            }
+                                        }
+                                        nir_def *res = (a->op == nir_op_ffma)
+                                            ? nir_ffma(&b, cand_v, new_scale, bias)
+                                            : nir_fmad(&b, cand_v, new_scale, bias);
+                                        nir_def_replace(&a->def, res);
+                                        impl_progress = true;
+                                        continue;
+                                    }
                                 }
                             }
                         }
                     }
-                    // Form 1B: fmul/fmad(fmul(v, c3), affine(x, c1, c2), [c4])
+                    // Form 1B: fmul/fmad(fmul(v[.swiz], c3), affine(x, c1, c2), [c4])
                     if (!matched && a->src[0].swizzle[0] == 0u && a->src[1].swizzle[0] == 0u) {
                         if (list_is_singular(&a->src[0].src.ssa->uses) &&
-                            match_mul_const(a->src[0].src.ssa, v, c3) &&
+                            match_mul_const(a->src[0].src.ssa, v, v_swiz, c3) &&
                             match_affine_const(a->src[1].src.ssa, aff_x, c1, c2)) {
                             matched = true;
                         } else if (list_is_singular(&a->src[1].src.ssa->uses) &&
-                                   match_mul_const(a->src[1].src.ssa, v, c3) &&
+                                   match_mul_const(a->src[1].src.ssa, v, v_swiz, c3) &&
                                    match_affine_const(a->src[0].src.ssa, aff_x, c1, c2)) {
                             matched = true;
                         }
@@ -12276,6 +12524,9 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                     if (!matched || !v || !aff_x || !std::isfinite(c1 * c3) || !std::isfinite(c2 * c3)) continue;
                     b.cursor = nir_before_instr(&a->instr);
                     b.fp_math_ctrl = nir_fp_fast_math;
+                    if (v_swiz != 0u || v->num_components != 1u) {
+                        v = nir_channel(&b, v, v_swiz);
+                    }
                     nir_def *new_scale = nir_fadd(&b, nir_fmul(&b, aff_x, nir_imm_float(&b, c1 * c3)),
                                                   nir_imm_float(&b, c2 * c3));
                     nir_def *res = nullptr;
