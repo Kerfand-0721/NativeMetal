@@ -2662,7 +2662,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
                                           PassInnerState &pstate) -> NmEmitStatus {
         const auto &c = commands[idx];
-        dst_writer.set_debug_body(record_only && !pstate.binning_only);
+        dst_writer.set_debug_edit(pstate.binning_only ? 1u : 0u);
+        struct DebugOff { IbWriter &w; ~DebugOff() { w.set_debug_edit(~0u); } } debug_off{dst_writer};
         const auto &c_relocs = relocs_by_cmd[idx];
         const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
         const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
@@ -12075,6 +12076,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
         nm::pm4::IbWriter w(lim);
         NmEmitStatus st = w.ensure_budget(512u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
         if (st != NM_EMIT_OK) return st;
+        w.set_debug_edit(2u);
         st = nm::pm4::emit_render_pipeline_state_immutable(w, *pl, mrt_ext, link_ext, ext2);
         if (st != NM_EMIT_OK) return st;
         nm::pm4::SegmentedBatch batch{};
@@ -12123,6 +12125,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
         nm::pm4::IbWriter w(lim);
         NmEmitStatus st = w.ensure_budget(512u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
         if (st != NM_EMIT_OK) return st;
+        w.set_debug_edit(3u);
         st = nm::pm4::emit_render_pipeline_state_binning_immutable(w, *pl, mrt_ext, link_ext, ext2);
         if (st != NM_EMIT_OK) return st;
         nm::pm4::SegmentedBatch batch{};
@@ -12219,17 +12222,24 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
 }
 
 extern "C++" { namespace nm::pm4 {
-const DebugWfi &debug_wfi() {
-    static const DebugWfi *w = [] {
-        auto *d = new DebugWfi{};
-        const char *k = std::getenv("NM_A740_WFI_KIND"); d->kind = static_cast<uint8_t>(k ? std::strtoul(k, nullptr, 16) : 0x26u);
-        for (const char *p = std::getenv("NM_A740_WFI"); p && *p; p = std::strchr(p, ','), p = p ? p + 1 : p) {
-            const unsigned long v = std::strtoul(p + 1, nullptr, 16); d->any = true;
-            if (*p == 'r') d->reg[v & 0xFFFFu] = 1u; else d->op[v & 0xFFu] = 1u;
+const DebugEdit *debug_edit(uint32_t kind) {
+    if (kind > 3u) return nullptr;
+    static const std::array<DebugEdit *, 4> t = [] {
+        std::array<DebugEdit *, 4> a{};
+        const char *names[4] = {"NM_A740_BODY", "NM_A740_BIN", "NM_A740_PSO", "NM_A740_BPSO"};
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const char *p = std::getenv(names[k]);
+            if (!p || !*p) continue;
+            auto *d = a[k] = new DebugEdit{}; d->any = true;
+            for (; p && *p; p = std::strchr(p, ','), p = p ? p + 1 : p) {
+                char *e = nullptr; const unsigned long v = std::strtoul(p + 2, &e, 16);
+                if (p[1] == 'r') { d->reg[v & 0xFFFFu] = static_cast<uint8_t>(p[0]); if (e && *e == '=') d->val[v & 0xFFFFu] = static_cast<uint32_t>(std::strtoul(e + 1, nullptr, 16)); }
+                else d->op[v & 0xFFu] = static_cast<uint8_t>(p[0]);
+            }
         }
-        return d;
+        return a;
     }();
-    return *w;
+    return t[kind];
 }
 const DebugTile &debug_tile() {
     static const DebugTile *t = [] {

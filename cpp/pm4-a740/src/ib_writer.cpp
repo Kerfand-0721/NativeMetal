@@ -669,7 +669,11 @@ NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, 
 
 NmEmitStatus IbWriter::emit_sds_entry(uint32_t group_id, const uint32_t entry[3]) {
     if (group_id >= 32u) return NM_EMIT_ERR_INVALID_ARGUMENT;
-    if (debug_body_ && debug_wfi().op[CP_SET_DRAW_STATE]) { break_sds_coalesce(); debug_wait(); }
+    if (debug_edit_ != nullptr) {
+        const uint8_t a = debug_edit_->op[CP_SET_DRAW_STATE];
+        if (a == 's') return NM_EMIT_OK;
+        if (a == 'w') { break_sds_coalesce(); debug_wait(); }
+    }
     const uint32_t gbit = 1u << group_id;
     const bool can_coalesce =
         a750_coalesce_sds_enabled() &&
@@ -884,6 +888,15 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    std::vector<std::pair<uint32_t, uint32_t>> dbg_regs;
+    if (debug_edit_ != nullptr) {
+        const uint8_t a = debug_edit_->op[CP_CONTEXT_REG_BUNCH];
+        if (a == 's') return NM_EMIT_OK;
+        if (a == 'w') { break_sds_coalesce(); debug_wait(); }
+        for (size_t i = 0; i < count; ++i) { uint32_t v = reg_vals[i].second; if (!debug_reg(reg_vals[i].first, v)) dbg_regs.push_back({reg_vals[i].first, v}); }
+        if (dbg_regs.empty()) return NM_EMIT_OK;
+        reg_vals = dbg_regs.data(); count = dbg_regs.size();
+    }
     const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
     auto &seg = batch_.segments.back();
     if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
@@ -899,7 +912,6 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
         }
     }
     if (debug_stage_ != 0 && debug_step()) return NM_EMIT_OK;
-    if (debug_body_ && debug_wfi().op[CP_CONTEXT_REG_BUNCH]) { debug_wait(); }
     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
                                       static_cast<uint16_t>(count * 2u));
     break_sds_coalesce();
@@ -3011,6 +3023,10 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
     if (segment_open_) {
         NmEmitStatus st = close_current_segment(true, true);
         if (st != NM_EMIT_OK) return st;
+    }
+    if (limits_.emit_ib1_preamble) {
+        debug_dump("ib", batch_.words.data(), batch_.words.size());
+        debug_dump("patch", reinterpret_cast<const uint32_t *>(batch_.ib2_patches.data()), batch_.ib2_patches.size() * sizeof(NmPm4Ib2Patch) / 4u);
     }
     out = std::move(batch_);
     return NM_EMIT_OK;
