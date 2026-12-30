@@ -2357,8 +2357,8 @@ NmEmitStatus IbWriter::emit_static_regs() {
     const struct fd_reg_pair static_pkt4[] = {
         RB_CCU_CNTL(
             A7XX,
-            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
-            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+            .concurrent_resolve_mode = debug_listed("noconc") ? CONCURRENT_RESOLVE_MODE_DISABLED : CONCURRENT_RESOLVE_MODE_2,
+            .concurrent_unresolve_mode = debug_listed("noconc") ? CONCURRENT_UNRESOLVE_MODE_DISABLED : CONCURRENT_UNRESOLVE_MODE_FULL,
         ),
         UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : 0x00040004u),
         A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),

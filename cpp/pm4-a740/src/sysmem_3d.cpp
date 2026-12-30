@@ -1480,8 +1480,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     if (!writer.ccu_cntl_emitted()) {
         const auto ccu_cntl = RB_CCU_CNTL(
             A7XX,
-            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
-            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+            .concurrent_resolve_mode = debug_listed("noconc") ? CONCURRENT_RESOLVE_MODE_DISABLED : CONCURRENT_RESOLVE_MODE_2,
+            .concurrent_unresolve_mode = debug_listed("noconc") ? CONCURRENT_UNRESOLVE_MODE_DISABLED : CONCURRENT_UNRESOLVE_MODE_FULL,
         );
         // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
         // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
@@ -2786,7 +2786,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .constslotid = 0x1FFu,
         .constslotid4coord = 0x1FFu,
     );
-    const auto sp_lb_limit = SP_LB_PARAM_LIMIT(A7XX, .primallocthreshold = 7u);
+    static const uint32_t k_lb = debug_listed("lb0") ? 0u : debug_listed("lb3") ? 3u : 7u;
+    const auto sp_lb_limit = SP_LB_PARAM_LIMIT(A7XX, .primallocthreshold = k_lb);
 
     const auto prog0 = SP_REG_PROG_ID_0(
         A7XX,
@@ -2827,6 +2828,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     if (!writer.is_a750() && ((((num_nonpos_var + 3u) / 4u) & 1u) != 0u)) {
         num_nonpos_var += 4u;
     }
+    static const bool k_pad = debug_listed("pad");
+    if (k_pad && num_nonpos_var) num_nonpos_var = std::min<uint32_t>(num_nonpos_var + 8u, 120u);
     const auto vpc_ps = VPC_PS_CNTL(
         A7XX,
         .numnonposvar = num_nonpos_var,
@@ -4969,7 +4972,9 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
         instance_count,
         vertex_count,
     };
-    return writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 3);
+    static const bool k_wfi = debug_listed("wfidraw");
+    const NmEmitStatus dst = writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 3);
+    return k_wfi && dst == NM_EMIT_OK ? writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0) : dst;
 }
 
 NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
@@ -5054,7 +5059,9 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, 
         static_cast<uint32_t>((idx_va >> 32) & 0xFFFFFFFFu),
         static_cast<uint32_t>(max_indices),
     };
-    return writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 7);
+    static const bool k_wfi = debug_listed("wfidraw");
+    const NmEmitStatus dst = writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 7);
+    return k_wfi && dst == NM_EMIT_OK ? writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0) : dst;
 }
 
 // Phase 3 Layer 6: Adreno 740 non-indexed indirect draw via CP_DRAW_INDIRECT_MULTI

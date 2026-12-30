@@ -4689,7 +4689,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             const uint32_t at = t_rp_tune.entry_count++;
                             t_rp_tune.entries[at] = NmPm4RpTuneEntry{sig, 0u, UINT32_MAX, UINT32_MAX, 0u};
                             t_rp_tune.pending = static_cast<int32_t>(at);
-                            for (uint32_t i = 0u; i < t_rp_tune.choice_count; ++i) {
+                            static const bool k_gmem = debug_listed("gmem"), k_sys = debug_listed("sysmem");
+                            if (k_gmem) tuned_gmem = true;
+                            if (k_sys) rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                            for (uint32_t i = 0u; !k_gmem && !k_sys && i < t_rp_tune.choice_count; ++i) {
                                 if (t_rp_tune.choices[i].sig != sig) continue;
                                 if (t_rp_tune.choices[i].mode == 0u) rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 else tuned_gmem = true;
@@ -12202,6 +12205,8 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
     }
     return NM_EMIT_OK;
 }
+
+extern "C++" { namespace nm::pm4 { bool debug_listed(const char *name) { return feature_listed("NM_A740_DEBUG", name); } } }
 
 int nm_pm4_a740_feature_enabled(const char *feature) {
     if (feature_listed("NM_A740_DISABLE", feature)) return 0;

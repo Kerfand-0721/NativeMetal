@@ -40,6 +40,8 @@ extern std::atomic<uint8_t> g_fast_sync_log_active;
 void count_fast_sync_inv7(NmBarrierOrigin origin);
 } // namespace detail
 
+bool debug_listed(const char *name);   // NM_A740_DEBUG, names joined by '+'
+
 struct IbLimits {
     uint32_t max_dwords_per_ib = 16384;
     uint32_t max_bo_refs_per_ib = 256;

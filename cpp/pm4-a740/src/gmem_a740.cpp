@@ -1745,8 +1745,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         if (!writer.ccu_cntl_emitted()) {
             const auto ccu_cntl = RB_CCU_CNTL(
                 A7XX,
-                .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
-                .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+                .concurrent_resolve_mode = debug_listed("noconc") ? CONCURRENT_RESOLVE_MODE_DISABLED : CONCURRENT_RESOLVE_MODE_2,
+                .concurrent_unresolve_mode = debug_listed("noconc") ? CONCURRENT_UNRESOLVE_MODE_DISABLED : CONCURRENT_UNRESOLVE_MODE_FULL,
             );
             // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
             // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
@@ -2455,12 +2455,15 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
 
     // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
     // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
+    static const bool k_binfs = debug_listed("binfs");
+    if (!k_binfs) {
     st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_SP_PS_CONFIG(.enabled = false));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false));
     if (st != NM_EMIT_OK) return st;
+    }
 
     st = emit_event_write7(writer, VSC_BINNING_START);
     if (st != NM_EMIT_OK) return st;
@@ -2802,7 +2805,9 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         if (vst != NM_EMIT_OK) return vst;
 
         const uint32_t vis_off = 0u;
-        vst = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+        static const bool k_novis = debug_listed("novis");
+        const uint32_t vis_word = k_novis ? 1u : vis_off;
+        vst = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_word, 1);
         if (vst != NM_EMIT_OK) return vst;
         return writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
     };
@@ -3572,6 +3577,11 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
         disable_sample_counter ||
         (sTileEndWfiMode == 1) ||
         (sTileEndWfiMode == 2 && has_fb_fetch);
+    static const bool k_clean = debug_listed("tileclean");
+    if (k_clean) {
+        for (const auto ev : {CCU_CLEAN_COLOR, CCU_RESOLVE_CLEAN}) if ((st = emit_event_write7(writer, ev)) != NM_EMIT_OK) return st;
+        if ((st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0)) != NM_EMIT_OK) return st;
+    }
     if (need_tile_end_wfi) {
         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
