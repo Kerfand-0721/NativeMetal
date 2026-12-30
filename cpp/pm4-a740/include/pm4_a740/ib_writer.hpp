@@ -761,7 +761,7 @@ public:
         if (a == 'w') debug_wait();
         return a == 's';
     }
-    NmEmitStatus debug_reinit();   // NM_A740_REINIT: parts of the start of a submission, repeated before a tiled pass
+    NmEmitStatus debug_reinit(const char *e);   // NM_A740_REINIT / NM_A740_REINIT_TILES: parts of the start of a submission, repeated before a tiled pass / its tiles; x<hex>. writes SP_UPDATE_CNTL
     void set_debug_edit(uint32_t kind) { debug_edit_ = debug_edit(kind); if (!debug_edit_ && limits_.emit_ib1_preamble) debug_edit_ = debug_edit(4u); }
     const DebugEdit *debug_edits() const { return debug_edit_; }
     void debug_wait() {

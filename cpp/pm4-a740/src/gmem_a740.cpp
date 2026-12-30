@@ -1700,7 +1700,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      bool skip_ccu_setup,
                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                      bool concurrent_bin) {
-    if (const NmEmitStatus rst = writer.debug_reinit(); rst != NM_EMIT_OK) return rst;
+    static const char *k_reinit = getenv("NM_A740_REINIT");
+    if (const NmEmitStatus rst = writer.debug_reinit(k_reinit); rst != NM_EMIT_OK) return rst;
     IbWriter::DebugStage debug_stage(writer, 'p', "pbegin");
     writer.reset_sysmem_mrt_dirty_mask();
     writer.invalidate_sysmem_fast_chain();
@@ -2638,6 +2639,8 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
         }
     }
 
+    static const char *k_tiles = getenv("NM_A740_REINIT_TILES");
+    if (const NmEmitStatus rst = writer.debug_reinit(k_tiles); rst != NM_EMIT_OK) return rst;
     // The binning pass ends with this marker whether or not it ran concurrently (Mesa emit_binning_pass, tu6_tile_render_begin).
     if (!writer.is_a750() && !concurrent_bin && !debug_listed("noend")) {
         const uint32_t m_vis_end = pack_marker(RM7_BIN_VISIBILITY_END, false);

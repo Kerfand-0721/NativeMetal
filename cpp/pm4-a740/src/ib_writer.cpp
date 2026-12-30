@@ -2577,14 +2577,14 @@ NmEmitStatus IbWriter::emit_bin_amble() {
     return emit_pkt7(CP_THREAD_CONTROL, &br, 1);
 }
 
-NmEmitStatus IbWriter::debug_reinit() {
-    static const char *e = std::getenv("NM_A740_REINIT");
+NmEmitStatus IbWriter::debug_reinit(const char *e) {
     if (!e) return NM_EMIT_OK;
     const auto ev = [&](enum vgt_event_type t) { const uint32_t w = static_cast<uint32_t>(CP_EVENT_WRITE7_0(.event = t, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM).value); return emit_pkt7(CP_EVENT_WRITE7, &w, 1); };
     const auto one = [&](enum adreno_pm4_type3_packets op, uint32_t v) { return emit_pkt7(op, &v, 1); };
     NmEmitStatus st = NM_EMIT_OK;
     for (const char *c = e; *c && st == NM_EMIT_OK; ++c) switch (*c) {
         case 'w': st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0); break;
+        case 'x': { char *end = nullptr; const uint32_t v = static_cast<uint32_t>(std::strtoul(c + 1, &end, 16)); st = emit_reg32(SP_UPDATE_CNTL(A7XX, .dword = v)); c = end; break; }
         case 'u': st = emit_reg32(SP_UPDATE_CNTL(A7XX, .dword = 0x1fffeffu)); break;
         case 'c': st = emit_reg32(SP_UPDATE_CNTL(A7XX, .dword = 0x60u)); break;
         case 's': st = emit_static_regs(); break;
