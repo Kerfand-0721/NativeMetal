@@ -13104,7 +13104,15 @@ fn batch_commit_impl(
             Vec::with_capacity(clean_roots.len());
         let mut clean_err: Option<(NmResourceToken, _)> = None;
         for &(root_tok, managed_info) in &clean_roots {
-            let (off, req_len) = if let Some((_, _)) = managed_info {
+            let can_narrow_dirty_range = managed_info.is_some()
+                || (!g.backend.is_imported_id(root_tok.id)
+                    && matches!(
+                        root_tok.kind,
+                        k if k == ResourceKind::DescriptorPool as u16
+                            || k == ResourceKind::ShaderBinary as u16
+                            || k == ResourceKind::Texture2D as u16
+                    ));
+            let (off, req_len) = if can_narrow_dirty_range {
                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
                     Some(Some((s, e))) if e > s => (s, e - s),
                     _ => (0u64, u64::MAX),
