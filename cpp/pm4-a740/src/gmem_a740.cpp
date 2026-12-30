@@ -1700,6 +1700,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      bool skip_ccu_setup,
                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                      bool concurrent_bin) {
+    if (const NmEmitStatus rst = writer.debug_reinit(); rst != NM_EMIT_OK) return rst;
     IbWriter::DebugStage debug_stage(writer, 'p', "pbegin");
     writer.reset_sysmem_mrt_dirty_mask();
     writer.invalidate_sysmem_fast_chain();

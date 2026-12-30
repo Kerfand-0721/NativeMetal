@@ -2577,6 +2577,30 @@ NmEmitStatus IbWriter::emit_bin_amble() {
     return emit_pkt7(CP_THREAD_CONTROL, &br, 1);
 }
 
+NmEmitStatus IbWriter::debug_reinit() {
+    static const char *e = std::getenv("NM_A740_REINIT");
+    if (!e) return NM_EMIT_OK;
+    const auto ev = [&](enum vgt_event_type t) { const uint32_t w = static_cast<uint32_t>(CP_EVENT_WRITE7_0(.event = t, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM).value); return emit_pkt7(CP_EVENT_WRITE7, &w, 1); };
+    const auto one = [&](enum adreno_pm4_type3_packets op, uint32_t v) { return emit_pkt7(op, &v, 1); };
+    NmEmitStatus st = NM_EMIT_OK;
+    for (const char *c = e; *c && st == NM_EMIT_OK; ++c) switch (*c) {
+        case 'w': st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0); break;
+        case 'u': st = emit_reg32(SP_UPDATE_CNTL(A7XX, .dword = 0x1fffeffu)); break;
+        case 'c': st = emit_reg32(SP_UPDATE_CNTL(A7XX, .dword = 0x60u)); break;
+        case 's': st = emit_static_regs(); break;
+        case 'm': st = one(CP_SET_MODE, 0u); break;
+        case 'b': st = one(CP_THREAD_CONTROL, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH)); break;
+        case 'r': st = one(CP_THREAD_CONTROL, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE); break;
+        case 'f': st = ev(CACHE_FLUSH7); break;
+        case 'i': st = ev(CACHE_INVALIDATE7); break;
+        case 'l': st = ev(LRZ_CACHE_INVALIDATE); break;
+        case 'a': st = emit_bin_amble(); break;
+        case 'F': hw_3d_init_emitted_ = false; st = ensure_a740_3d_static_init(); break;
+        default: break;
+    }
+    return st;
+}
+
 NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     BarrierOriginScope origin(*this, NmBarrierOrigin::SegInit);
     if (hw_3d_init_emitted_ || !limits_.emit_ib1_preamble) {
@@ -2596,6 +2620,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         return emit_pkt7(CP_EVENT_WRITE7, &word, 1);
     };
 
+    IbWriter::DebugStage debug_stage(*this, 'i', "init");
     // 1. Invalidate CCU/LRZ/UCHE + reset SP stage/bindless caches + WFI
     //    (Mesa fd6_emit.cc:1116-1140, tu_cmd_buffer.cc tu_init_hw, golden sub9.txt:9-31).
     //    The CCU is always invalidated here: this submission may start after a preemption between the bins of another ring's
