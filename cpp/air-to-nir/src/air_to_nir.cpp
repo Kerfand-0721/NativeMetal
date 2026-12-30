@@ -9084,10 +9084,20 @@ private:
         if (starts_with(op, "air.tanh.") && a0()) {
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
-            nir_def *ax = nir_fabs(&b_, x);
-            // Overflow-free identity for both FP16 and FP32: tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
-            nir_def *e = nir_fexp2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, -2.8853900817779268, bs)));
             nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            if (bs == 32u) {
+                // Exact IEEE-754 FP32 identity: tanh(x) = 2 / (1 + exp(-2x)) - 1.
+                // Works for all finite x and +-inf (exp2(+inf)=+inf -> rcp(+inf)=0 -> -1;
+                // exp2(-inf)=0 -> rcp(1)=1 -> +1), cuts 9 ops -> 5 ops, and lets nir_opt_algebraic
+                // collapse GELU `0.5 * x * (1 + tanh(u))` directly into `x * rcp(1 + exp2(-2/ln2 * u))`!
+                nir_def *e = nir_fexp2(&b_, nir_fmul(&b_, x, nir_imm_float(&b_, -2.8853900817779268f)));
+                nir_def *sig = nir_frcp(&b_, nir_fadd(&b_, one, e));
+                out.ssa = nir_fmad(&b_, sig, nir_imm_float(&b_, 2.0f), nir_imm_float(&b_, -1.0f));
+                return true;
+            }
+            nir_def *ax = nir_fabs(&b_, x);
+            // Overflow-free identity for FP16: tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
+            nir_def *e = nir_fexp2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, -2.8853900817779268, bs)));
             nir_def *r = nir_fdiv(&b_, nir_fsub(&b_, one, e), nir_fadd(&b_, one, e));
             out.ssa = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, r), r);
             return true;

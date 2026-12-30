@@ -190,14 +190,25 @@ public:
     bool read(unsigned n, uint64_t &out) {
         if (n > 64 || nbits_ - bitpos_ < n) return false;
         if (n == 0) { out = 0; return true; }
+        const size_t byte_idx = bitpos_ >> 3;
+        const unsigned bit_off = static_cast<unsigned>(bitpos_ & 7);
+        // Fast path: single unaligned 64-bit little-endian load for <= 57 bits when 8 bytes remain.
+        if (n <= 57u && byte_idx + 8u <= size_) {
+            uint64_t word = 0;
+            std::memcpy(&word, data_ + byte_idx, sizeof(word));
+            word >>= bit_off;
+            out = word & ((uint64_t(1) << n) - 1u);
+            bitpos_ += n;
+            return true;
+        }
         uint64_t val = 0;
         unsigned shift = 0;
         while (n > 0) {
-            const size_t byte_idx = bitpos_ >> 3;
-            const unsigned bit_off = static_cast<unsigned>(bitpos_ & 7);
-            const unsigned avail = 8 - bit_off;
+            const size_t bi = bitpos_ >> 3;
+            const unsigned bo = static_cast<unsigned>(bitpos_ & 7);
+            const unsigned avail = 8 - bo;
             const unsigned take = std::min(n, avail);
-            const uint64_t chunk = (static_cast<uint64_t>(data_[byte_idx]) >> bit_off) &
+            const uint64_t chunk = (static_cast<uint64_t>(data_[bi]) >> bo) &
                                    ((uint64_t(1) << take) - 1u);
             val |= (chunk << shift);
             bitpos_ += take;
@@ -210,10 +221,23 @@ public:
 
     bool read_vbr(unsigned width, uint64_t &out) {
         if (width < 2 || width > 32) return false;
-        uint64_t res = 0;
-        unsigned shift = 0;
         const uint64_t mask = (uint64_t(1) << (width - 1)) - 1u;
         const uint64_t cont = uint64_t(1) << (width - 1);
+        // Fast path for the 95%+ case: single-chunk VBR value fitting in 64-bit peek.
+        const size_t byte_idx = bitpos_ >> 3;
+        if (byte_idx + 8u <= size_) {
+            uint64_t word = 0;
+            std::memcpy(&word, data_ + byte_idx, sizeof(word));
+            word >>= (bitpos_ & 7u);
+            const uint64_t piece = word & ((uint64_t(1) << width) - 1u);
+            if ((piece & cont) == 0) {
+                bitpos_ += width;
+                out = piece;
+                return true;
+            }
+        }
+        uint64_t res = 0;
+        unsigned shift = 0;
         for (int iter = 0; iter < 16; ++iter) {
             uint64_t piece = 0;
             if (!read(width, piece)) return false;
@@ -266,8 +290,9 @@ private:
 
 class BitcodeParser {
 public:
-    BitcodeParser(const uint8_t *data, size_t size, AirModule &mod)
-        : br_(data, size), mod_(mod) {}
+    BitcodeParser(const uint8_t *data, size_t size, AirModule &mod,
+                  const std::string *lazy_target_fn = nullptr)
+        : br_(data, size), mod_(mod), lazy_target_fn_(lazy_target_fn) {}
 
     bool run(std::string &err) {
         uint64_t magic = 0;
@@ -341,6 +366,81 @@ public:
         }
         pending_old_md_values_.clear();
 
+        // If lazy function-body parsing was enabled, parse ONLY the requested entry function
+        // (+ air.static_init + transitive intra-module callees). Fall back to parsing all
+        // deferred bodies if target_fn did not match any defined function in this module.
+        if (!deferred_fn_bodies_.empty()) {
+            std::unordered_map<size_t, size_t> fidx_to_def;
+            fidx_to_def.reserve(deferred_fn_bodies_.size());
+            for (size_t di = 0; di < deferred_fn_bodies_.size(); ++di) {
+                fidx_to_def[deferred_fn_bodies_[di].fn_idx] = di;
+            }
+            std::vector<uint8_t> queued(mod_.functions.size(), 0u);
+            std::vector<size_t> worklist;
+            bool matched_target = false;
+            const std::string &want = *lazy_target_fn_;
+            for (const auto &db : deferred_fn_bodies_) {
+                const AirFunction &fn = mod_.functions[db.fn_idx];
+                if (fn.section == "air.static_init") {
+                    if (!queued[db.fn_idx]) {
+                        queued[db.fn_idx] = 1u;
+                        worklist.push_back(db.fn_idx);
+                    }
+                }
+                if (!want.empty() && fn.name == want) {
+                    matched_target = true;
+                    if (!queued[db.fn_idx]) {
+                        queued[db.fn_idx] = 1u;
+                        worklist.push_back(db.fn_idx);
+                    }
+                }
+            }
+            if (!matched_target) {
+                for (const auto &db : deferred_fn_bodies_) {
+                    if (!queued[db.fn_idx]) {
+                        queued[db.fn_idx] = 1u;
+                        worklist.push_back(db.fn_idx);
+                    }
+                }
+            }
+
+            auto enqueue_if_defined_fn = [&](uint32_t vid) {
+                if (vid < mod_.values.size()) {
+                    const AirValueRef &vr = mod_.values[vid];
+                    if (vr.kind == ValueKind::Function && vr.index < mod_.functions.size()) {
+                        const size_t fi = vr.index;
+                        if (!queued[fi] && fidx_to_def.count(fi)) {
+                            queued[fi] = 1u;
+                            worklist.push_back(fi);
+                        }
+                    }
+                }
+            };
+
+            for (size_t wi = 0; wi < worklist.size(); ++wi) {
+                const size_t fi = worklist[wi];
+                const auto it = fidx_to_def.find(fi);
+                if (it == fidx_to_def.end()) continue;
+                const DeferredFnBody &db = deferred_fn_bodies_[it->second];
+                br_.seek_bits(db.start_pos);
+                if (!parse_function_block_for(db.fn_idx, db.val_base, db.abbrev_w, db.end_pos, err)) {
+                    return false;
+                }
+                const AirFunction &pfn = mod_.functions[fi];
+                for (const auto &bb : pfn.blocks) {
+                    for (const auto &ins : bb.insts) {
+                        if (ins.callee_val_id) enqueue_if_defined_fn(ins.callee_val_id);
+                        for (uint32_t op : ins.operands) enqueue_if_defined_fn(op);
+                        for (const auto &pi : ins.phi) enqueue_if_defined_fn(pi.val_id);
+                    }
+                }
+                for (const auto &lc : pfn.local_constants) {
+                    for (uint32_t el : lc.elems) enqueue_if_defined_fn(el);
+                }
+            }
+            deferred_fn_bodies_.clear();
+        }
+
         return true;
     }
 
@@ -351,10 +451,19 @@ private:
         uint32_t val_type_id;
         uint32_t val_id;
     };
+    struct DeferredFnBody {
+        size_t fn_idx;
+        uint32_t val_base;
+        unsigned abbrev_w;
+        size_t start_pos;
+        size_t end_pos;
+    };
     BitReader br_;
     AirModule &mod_;
+    const std::string *lazy_target_fn_ = nullptr;
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
     std::vector<PendingOldMdValue> pending_old_md_values_;
+    std::vector<DeferredFnBody> deferred_fn_bodies_;
     uint32_t mod_version_ = 0;
     size_t next_fn_body_idx_ = 0;
 
@@ -1056,20 +1165,29 @@ private:
 
     bool parse_function_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
         // Find next non-declaration function in module order.
-        AirFunction *fn = nullptr;
+        size_t fn_idx = SIZE_MAX;
         while (next_fn_body_idx_ < mod_.functions.size()) {
             if (!mod_.functions[next_fn_body_idx_].is_declaration) {
-                fn = &mod_.functions[next_fn_body_idx_++];
+                fn_idx = next_fn_body_idx_++;
                 break;
             }
             next_fn_body_idx_++;
         }
-        if (!fn) {
+        if (fn_idx == SIZE_MAX) {
             err = "FUNCTION_BLOCK without matching defined function";
             return false;
         }
+        const uint32_t val_base = static_cast<uint32_t>(mod_.values.size());
+        if (lazy_target_fn_ && !lazy_target_fn_->empty()) {
+            deferred_fn_bodies_.push_back({fn_idx, val_base, abbrev_w, br_.bitpos(), end_pos});
+            return true;
+        }
+        return parse_function_block_for(fn_idx, val_base, abbrev_w, end_pos, err);
+    }
 
-        fn->local_value_base = static_cast<uint32_t>(mod_.values.size());
+    bool parse_function_block_for(size_t fn_idx, uint32_t val_base, unsigned abbrev_w, size_t end_pos, std::string &err) {
+        AirFunction *fn = &mod_.functions[fn_idx];
+        fn->local_value_base = val_base;
         fn->local_values.clear();
         fn->local_constants.clear();
         fn->inst_locs.clear();
@@ -2151,6 +2269,21 @@ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::st
         return false;
     }
     BitcodeParser parser(bc_ptr, bc_size, out);
+    if (!parser.run(err)) return false;
+    out.precompute_type_layouts();
+    return true;
+}
+
+bool parse_air_bitcode_for_entry(const uint8_t *data, size_t size,
+                                 const std::string &target_fn,
+                                 AirModule &out, std::string &err) {
+    out = AirModule{};
+    const uint8_t *bc_ptr = nullptr;
+    size_t bc_size = 0;
+    if (!unwrap_bitcode(data, size, bc_ptr, bc_size, err)) {
+        return false;
+    }
+    BitcodeParser parser(bc_ptr, bc_size, out, target_fn.empty() ? nullptr : &target_fn);
     if (!parser.run(err)) return false;
     out.precompute_type_layouts();
     return true;
