@@ -669,6 +669,7 @@ NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, 
 
 NmEmitStatus IbWriter::emit_sds_entry(uint32_t group_id, const uint32_t entry[3]) {
     if (group_id >= 32u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    if (debug_body_ && debug_wfi().op[CP_SET_DRAW_STATE]) { break_sds_coalesce(); debug_wait(); }
     const uint32_t gbit = 1u << group_id;
     const bool can_coalesce =
         a750_coalesce_sds_enabled() &&
@@ -897,6 +898,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
+    if (debug_body_ && debug_wfi().op[CP_CONTEXT_REG_BUNCH]) { debug_wait(); }
     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
                                       static_cast<uint16_t>(count * 2u));
     break_sds_coalesce();

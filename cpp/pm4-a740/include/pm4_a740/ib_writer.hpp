@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +43,9 @@ void count_fast_sync_inv7(NmBarrierOrigin origin);
 
 bool debug_listed(const char *name);   // NM_A740_DEBUG, names joined by '+'
 extern thread_local bool t_debug_binning;   // the draws of a binning pass are being recorded
+// NM_A740_WFI: comma list of r<hex reg> / o<hex pkt7 opcode>; a tiled draw body waits for idle before each of them.
+struct DebugWfi { bool any; std::array<uint8_t, 65536> reg; std::array<uint8_t, 256> op; uint8_t kind; };
+const DebugWfi &debug_wfi();
 
 struct IbLimits {
     uint32_t max_dwords_per_ib = 16384;
@@ -372,6 +376,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_body_, 0)) for (uint32_t i = 0u; i < count; ++i) if (debug_wfi().reg[(reg + i) & 0xFFFFu]) { debug_wait(); break; }
         const NmEmitStatus st = claim_ib1_words(1u + count);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
         uint32_t *dst = alloc_words(1u + count);
@@ -384,6 +389,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_body_, 0) && debug_wfi().reg[reg.reg & 0xFFFFu]) debug_wait();
         const NmEmitStatus st = claim_ib1_words(2u);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
         uint32_t *dst = alloc_words(2u);
@@ -396,6 +402,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_body_, 0) && debug_wfi().reg[reg_lo.reg & 0xFFFFu]) debug_wait();
         const uint64_t combined = value | reg_lo.value;
         const NmEmitStatus st = claim_ib1_words(3u);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
@@ -410,6 +417,7 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        if (__builtin_expect(debug_body_, 0) && debug_wfi().op[opcode & 0xFFu]) debug_wait();
         // Guard (f): invalidate SYSMEM fast-chain state on any non-RM6_DIRECT_RENDER marker,
         // compute dispatch, blit, IB2 call, mode switch, or resolve event.
         switch (opcode) {
@@ -730,7 +738,13 @@ public:
     // Finalize current segment and move out completed SegmentedBatch.
     NmEmitStatus finish(SegmentedBatch &out);
 
+    void set_debug_body(bool on) { debug_body_ = on && debug_wfi().any; }
+    void debug_wait() {
+        if (claim_ib1_words(1u) == NM_EMIT_OK) *alloc_words(1u) = pm4_pkt7_hdr(debug_wfi().kind, 0u);
+    }
+
 private:
+    bool debug_body_ = false;
     static constexpr uint32_t kPostBarrierReserveDwordsA740 = 24;
     static constexpr uint32_t kPostBarrierReserveDwordsA750 = 32;
     uint32_t post_barrier_reserve_dwords() const {

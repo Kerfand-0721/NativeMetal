@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cstdio>
+namespace nm::pm4 { void debug_dump(const char *tag, const unsigned int *w, unsigned long n); }
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
@@ -2661,6 +2663,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
                                           PassInnerState &pstate) -> NmEmitStatus {
         const auto &c = commands[idx];
+        dst_writer.set_debug_body(record_only && !pstate.binning_only);
         const auto &c_relocs = relocs_by_cmd[idx];
         const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
         const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
@@ -2886,6 +2889,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 pstate.cur_pipe_reads_fb = reads_fb;
+                if (record_only && !pstate.binning_only) {
+                    uint32_t w[512]{}; const uint32_t n = std::min<uint32_t>(c.payload_bytes, 2032u);
+                    w[0] = static_cast<uint32_t>(eff_sds_va); w[1] = static_cast<uint32_t>(eff_sds_va >> 32u); w[2] = eff_sds_dwords; w[3] = n;
+                    std::memcpy(w + 4, cur_pipe_ptr, n); debug_dump("pl", w, 4u + (n + 3u) / 4u);
+                }
                 const bool in_per_draw_sds =
                     record_only && pstate.per_draw_sds != nullptr && !pstate.binning_only;
                 if (pstate.binning_only) {
@@ -7286,6 +7294,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 const uint32_t bin_ib2_count = static_cast<uint32_t>(binning_body_batch.words.size());
                                 st = writer.append_ib2_block(binning_body_batch.words.data(), bin_ib2_count,
                                                              &bin_ib2_offset);
+                                debug_dump("bin", binning_body_batch.words.data(), bin_ib2_count);
+                                debug_dump("body", body_batch.words.data(), body_batch.words.size());
+                                debug_dump("sdspool", body_sds_ctx.pool.data(), body_sds_ctx.pool.size());
                                 if (st != NM_EMIT_OK) return st;
                                 const uint64_t vsc_va = cb_pass
                                     ? (limits.vsc_bo_va +
@@ -12079,6 +12090,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
         std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+        nm::pm4::debug_dump("pso", batch.words.data(), cnt);
         *out_word_count = cnt;
         return NM_EMIT_OK;
 #if defined(__EXCEPTIONS) && __EXCEPTIONS
@@ -12207,7 +12219,28 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
     return NM_EMIT_OK;
 }
 
-extern "C++" { namespace nm::pm4 { thread_local bool t_debug_binning = false; bool debug_listed(const char *name) { return feature_listed("NM_A740_DEBUG", name); } } }
+extern "C++" { namespace nm::pm4 {
+const DebugWfi &debug_wfi() {
+    static const DebugWfi *w = [] {
+        auto *d = new DebugWfi{};
+        const char *k = std::getenv("NM_A740_WFI_KIND"); d->kind = static_cast<uint8_t>(k ? std::strtoul(k, nullptr, 16) : 0x26u);
+        for (const char *p = std::getenv("NM_A740_WFI"); p && *p; p = std::strchr(p, ','), p = p ? p + 1 : p) {
+            const unsigned long v = std::strtoul(p + 1, nullptr, 16); d->any = true;
+            if (*p == 'r') d->reg[v & 0xFFFFu] = 1u; else d->op[v & 0xFFu] = 1u;
+        }
+        return d;
+    }();
+    return *w;
+}
+void debug_dump(const char *tag, const uint32_t *w, size_t n) {
+    static const char *path = std::getenv("NM_A740_DUMP");
+    if (!path || n == 0u) return;
+    if (FILE *f = std::fopen(path, "ab")) {
+        char t[8]{}; std::strncpy(t, tag, 8); const uint32_t c = static_cast<uint32_t>(n);
+        std::fwrite(t, 1, 8, f); std::fwrite(&c, 4, 1, f); std::fwrite(w, 4, n, f); std::fclose(f);
+    }
+}
+thread_local bool t_debug_binning = false; bool debug_listed(const char *name) { return feature_listed("NM_A740_DEBUG", name); } } }
 
 int nm_pm4_a740_feature_enabled(const char *feature) {
     if (feature_listed("NM_A740_DISABLE", feature)) return 0;
