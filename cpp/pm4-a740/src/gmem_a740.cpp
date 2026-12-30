@@ -3276,6 +3276,10 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
 
+    // The override acts on draws that are still in the pipe: changing it before they finish frees varying storage in use and gives a
+    // vertex of a visible triangle the values of another. The next tile and the epilogue write it with the GPU idle (Mesa tu6_render_tile).
+    static const bool k_old = debug_listed("oldovr");
+    const bool override_at_tile_end = writer.is_a750() || k_old;
     NmEmitStatus st = NM_EMIT_OK;
     if (partial_cond_skip != nullptr && partial_cond_skip->cond_dwords_idx != UINT32_MAX) {
         // Close draw-state groups & conditional body skip BEFORE unconditional RM6_BIN_END_OF_DRAWS
@@ -3292,9 +3296,11 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
             st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
             if (st != NM_EMIT_OK) return st;
-            const uint32_t vis_on = 1u;
-            st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
-            if (st != NM_EMIT_OK) return st;
+            if (override_at_tile_end) {
+                const uint32_t vis_on = 1u;
+                st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
+                if (st != NM_EMIT_OK) return st;
+            }
         }
     } else {
         if (hw_vsc_active) {
@@ -3302,9 +3308,11 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
             const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
             st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
             if (st != NM_EMIT_OK) return st;
-            const uint32_t vis_on = 1u;
-            st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
-            if (st != NM_EMIT_OK) return st;
+            if (override_at_tile_end) {
+                const uint32_t vis_on = 1u;
+                st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
+                if (st != NM_EMIT_OK) return st;
+            }
         }
 
         // 1. Disable draw-state groups once (fd6_gmem.cc:1964).
