@@ -25957,10 +25957,6 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         }
 #endif
     }
-    fn->_uboSpecCount = src->_uboSpecCount;
-    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
-    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
-    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
     fn->_ir3Bytecode = src->_ir3Bytecode;
     fn->_immWordsData = src->_immWordsData;
     fn->_immConstOffsetVec4 = src->_immConstOffsetVec4;

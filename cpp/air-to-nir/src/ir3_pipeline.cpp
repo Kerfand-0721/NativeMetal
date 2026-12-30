@@ -4105,12 +4105,18 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
 
             uint32_t unroll_k = 4u;
             if (is_pure_alu_loop) {
-                // 4x unroll for pure FMA/ALU compute loops; 2x when SFU ops or fragment stage
-                // to overlap SFU latency without inflating register pressure, I-cache, or PSO compile time.
+                // 8x unroll for compact pure-ALU compute loops (e.g. WGSL FMA); 4x for normal
+                // compute or compact fragment loops (e.g. Mandelbrot/Julia); 2x when SFU-heavy.
                 if (is_frag_stage && (pure_alu_nonconst_ops > 28u || pure_alu_sfu_ops > 3u)) {
                     continue;
                 }
-                if (pure_alu_sfu_ops > 0u || is_frag_stage || (const_trips_val & 3u) != 0u) {
+                if (!is_frag_stage && pure_alu_sfu_ops == 0u && pure_alu_nonconst_ops <= 24u &&
+                    const_trips_val >= 32u && (const_trips_val & 7u) == 0u) {
+                    unroll_k = 8u;
+                } else if (is_frag_stage && pure_alu_sfu_ops <= 1u && pure_alu_nonconst_ops <= 24u &&
+                           const_trips_val >= 16u && (const_trips_val & 3u) == 0u) {
+                    unroll_k = 4u;
+                } else if (pure_alu_sfu_ops > 0u || is_frag_stage || (const_trips_val & 3u) != 0u) {
                     if ((const_trips_val & 1u) != 0u) continue;
                     unroll_k = 2u;
                 }
@@ -11575,7 +11581,24 @@ bool opt_fold_packed_int8_dot4(nir_shader *nir) {
                         sarg = wb;
                         uarg = wa;
                     }
-                    nir_def *u_shifted = nir_ixor(&b, uarg, nir_imm_int(&b, static_cast<int>(0x80808080u)));
+                    nir_def *imm_sign = nir_imm_int(&b, static_cast<int>(0x80808080u));
+                    nir_def *u_shifted = nullptr;
+                    if (nir_def_instr(uarg)->type == nir_instr_type_alu) {
+                        nir_alu_instr *ua = nir_instr_as_alu(nir_def_instr(uarg));
+                        if (ua->op == nir_op_ixor && ua->def.num_components == 1u &&
+                            ua->src[0].swizzle[0] == 0u && ua->src[1].swizzle[0] == 0u) {
+                            nir_def *x0 = ua->src[0].src.ssa;
+                            nir_def *x1 = ua->src[1].src.ssa;
+                            if (def_loop_depth(x1) < def_loop_depth(x0)) {
+                                u_shifted = nir_ixor(&b, x0, nir_ixor(&b, x1, imm_sign));
+                            } else if (def_loop_depth(x0) < def_loop_depth(x1)) {
+                                u_shifted = nir_ixor(&b, x1, nir_ixor(&b, x0, imm_sign));
+                            }
+                        }
+                    }
+                    if (!u_shifted) {
+                        u_shifted = nir_ixor(&b, uarg, imm_sign);
+                    }
                     acc = nir_sudot_4x8_iadd(&b, sarg, u_shifted, acc ? acc : imm_zero);
                     if (sarg_counts[sarg]++ == 0u) {
                         sarg_order.push_back(sarg);
@@ -12412,6 +12435,50 @@ bool opt_fold_const_scale_into_fmad(nir_shader *nir) {
                             }
                             res = (a->op == nir_op_fmad) ? nir_fmad(&b, p, q, c4)
                                                          : nir_ffma(&b, p, q, c4);
+                        }
+                        nir_def_replace(&a->def, res);
+                        impl_progress = true;
+                        continue;
+                    }
+                    // Pattern 1D (SFU-shadow scale hoisting):
+                    //   fmad/fmul(x, fmul(sfu_op, k), [c4]) -> fmad/fmul(fmul(x, k), sfu_op, [c4])
+                    // Allows `fmul(x, k)` to execute inside the SFU latency shadow of frcp/fexp2/frsq/fsqrt
+                    // instead of stalling behind `(ss)` (e.g. GELU `v = mad(x, rcp(...) * 2.0, bias)`).
+                    auto is_sfu_def = [&](nir_def *d) -> bool {
+                        nir_instr *di = d ? nir_def_instr(d) : nullptr;
+                        if (!di || di->block != blk || di->type != nir_instr_type_alu) return false;
+                        const nir_op op = nir_instr_as_alu(di)->op;
+                        return op == nir_op_frcp || op == nir_op_fexp2 || op == nir_op_flog2 ||
+                               op == nir_op_frsq || op == nir_op_fsqrt || op == nir_op_fsin ||
+                               op == nir_op_fcos;
+                    };
+                    nir_def *sfu_inner = nullptr;
+                    uint8_t sfu_swiz = 0u;
+                    float sfu_k = 0.0f;
+                    nir_def *other_op = nullptr;
+                    if (list_is_singular(&a->src[1].src.ssa->uses) &&
+                        match_mul_const(a->src[1].src.ssa, sfu_inner, sfu_swiz, sfu_k) &&
+                        is_sfu_def(sfu_inner) && !is_sfu_def(a->src[0].src.ssa)) {
+                        other_op = a->src[0].src.ssa;
+                    } else if (list_is_singular(&a->src[0].src.ssa->uses) &&
+                               match_mul_const(a->src[0].src.ssa, sfu_inner, sfu_swiz, sfu_k) &&
+                               is_sfu_def(sfu_inner) && !is_sfu_def(a->src[1].src.ssa)) {
+                        other_op = a->src[1].src.ssa;
+                    }
+                    if (other_op && sfu_inner && sfu_swiz == 0u) {
+                        b.cursor = nir_before_instr(&a->instr);
+                        b.fp_math_ctrl = nir_fp_fast_math;
+                        nir_def *scaled_x = nir_fmul(&b, other_op, nir_imm_float(&b, sfu_k));
+                        nir_def *res = nullptr;
+                        if (a->op == nir_op_fmul) {
+                            res = nir_fmul(&b, scaled_x, sfu_inner);
+                        } else {
+                            nir_def *c4 = a->src[2].src.ssa;
+                            if (a->src[2].swizzle[0] != 0u || c4->num_components != 1u) {
+                                c4 = nir_channel(&b, c4, a->src[2].swizzle[0]);
+                            }
+                            res = (a->op == nir_op_fmad) ? nir_fmad(&b, scaled_x, sfu_inner, c4)
+                                                         : nir_ffma(&b, scaled_x, sfu_inner, c4);
                         }
                         nir_def_replace(&a->def, res);
                         impl_progress = true;
