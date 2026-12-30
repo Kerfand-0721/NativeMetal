@@ -438,6 +438,29 @@ fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
         let start = (ptr as usize) & !(LINE - 1);
         let end = (ptr as usize).saturating_add(len);
         let mut cur = start;
+        // 8x unroll (512 bytes/iter) to cut loop/branch overhead on large buffers/IOSurfaces.
+        while end - cur >= 8 * LINE {
+            core::arch::asm!(
+                "dc cvac, {0}",
+                "dc cvac, {1}",
+                "dc cvac, {2}",
+                "dc cvac, {3}",
+                "dc cvac, {4}",
+                "dc cvac, {5}",
+                "dc cvac, {6}",
+                "dc cvac, {7}",
+                in(reg) cur,
+                in(reg) cur + LINE,
+                in(reg) cur + 2 * LINE,
+                in(reg) cur + 3 * LINE,
+                in(reg) cur + 4 * LINE,
+                in(reg) cur + 5 * LINE,
+                in(reg) cur + 6 * LINE,
+                in(reg) cur + 7 * LINE,
+                options(nostack, preserves_flags)
+            );
+            cur += 8 * LINE;
+        }
         while cur < end {
             core::arch::asm!("dc cvac, {0}", in(reg) cur, options(nostack, preserves_flags));
             cur = cur.saturating_add(LINE);
@@ -461,6 +484,29 @@ fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
         let start = (ptr as usize) & !(LINE - 1);
         let end = (ptr as usize).saturating_add(len);
         let mut cur = start;
+        // 8x unroll (512 bytes/iter) to cut loop/branch overhead on large buffers/IOSurfaces.
+        while end - cur >= 8 * LINE {
+            core::arch::asm!(
+                "dc civac, {0}",
+                "dc civac, {1}",
+                "dc civac, {2}",
+                "dc civac, {3}",
+                "dc civac, {4}",
+                "dc civac, {5}",
+                "dc civac, {6}",
+                "dc civac, {7}",
+                in(reg) cur,
+                in(reg) cur + LINE,
+                in(reg) cur + 2 * LINE,
+                in(reg) cur + 3 * LINE,
+                in(reg) cur + 4 * LINE,
+                in(reg) cur + 5 * LINE,
+                in(reg) cur + 6 * LINE,
+                in(reg) cur + 7 * LINE,
+                options(nostack, preserves_flags)
+            );
+            cur += 8 * LINE;
+        }
         while cur < end {
             core::arch::asm!("dc civac, {0}", in(reg) cur, options(nostack, preserves_flags));
             cur = cur.saturating_add(LINE);

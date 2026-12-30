@@ -1428,15 +1428,19 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         size_t size() const { return len; }
         bool empty() const { return len == 0; }
     };
-    // R16-0: Keep CSR reloc index built via thread-local scratch (zero heap allocs) even
-    // under `skip_reloc_tables` so GMEM UAV write & pass-fusion overlap checks (`L2225`/`L2253`/`L2347`)
-    // stay 100% exact while `IbWriter` still skips output `bo_refs`/`relocs` table construction.
+    // Direct submissions with `skip_reloc_tables` never emit output reloc tables.
+    // When the entire batch fits within `max_relocs_per_ib`, every inner command fits
+    // too, so build the per-command CSR relocation index lazily only if actually queried
+    // (e.g. for GMEM UAV hazard, UBWC, or pass-fusion overlap checks).
+    const bool lazy_relocs = limits.skip_reloc_tables &&
+                             hdr.reloc_count <= limits.max_relocs_per_ib;
     static thread_local std::vector<uint32_t> tls_reloc_offsets;
     static thread_local std::vector<NmRelocEntry> tls_reloc_sorted;
     static thread_local std::vector<uint32_t> tls_reloc_cursor;
     const NmRelocEntry *reloc_base = nullptr;
     const uint32_t *reloc_offsets_ptr = nullptr;
-    if (hdr.reloc_count > 0 && hdr.command_count > 0) {
+    auto build_reloc_index = [&]() {
+        if (!hdr.reloc_count || !hdr.command_count) return;
         const size_t offset_len = static_cast<size_t>(hdr.command_count) + 1u;
         if (tls_reloc_offsets.capacity() > 65536u && offset_len <= 16384u) {
             std::vector<uint32_t>().swap(tls_reloc_offsets);
@@ -1467,17 +1471,14 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
             reloc_base = tls_reloc_sorted.data();
         }
         reloc_offsets_ptr = tls_reloc_offsets.data();
-    }
-    struct RelocsByCmd {
-        const NmRelocEntry *base;
-        const uint32_t *offsets;
-        RelocSpan operator[](uint32_t idx) const {
-            if (!offsets) return RelocSpan{nullptr, 0u};
-            const uint32_t start = offsets[idx];
-            const uint32_t end = offsets[idx + 1u];
-            return RelocSpan{base ? (base + start) : nullptr, end - start};
-        }
-    } relocs_by_cmd{reloc_base, reloc_offsets_ptr};
+    };
+    if (!lazy_relocs) build_reloc_index();
+    auto relocs_by_cmd = [&](uint32_t idx) -> RelocSpan {
+        if (!reloc_offsets_ptr && lazy_relocs) build_reloc_index();
+        if (!reloc_offsets_ptr) return RelocSpan{nullptr, 0u};
+        const uint32_t start = reloc_offsets_ptr[idx];
+        return RelocSpan{reloc_base ? (reloc_base + start) : nullptr, reloc_offsets_ptr[idx + 1u] - start};
+    };
 
     // A detached drawable is often presented in a separate command buffer.
     // Keep the hardware submission and the normal producer/consumer barriers.
@@ -1576,6 +1577,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_IND_UCHE_LOOKAHEAD");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    bool no_ubwc_resources = false;
     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
         if ((commands[idx].flags & NM_CMD_FLAG_CS_WRITES_UBWC) != 0u) {
             return true;
@@ -1583,7 +1585,16 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         if (hdr.reloc_count == 0u) {
             return false;
         }
-        const auto rspan = relocs_by_cmd[idx];
+        if (lazy_relocs && !reloc_offsets_ptr) {
+            if (no_ubwc_resources) return false;
+            bool found = false;
+            for (uint32_t i = 0; i < hdr.resource_count; ++i) {
+                if (resources[i].layout == NM_LAYOUT_UBWC_4) { found = true; break; }
+            }
+            no_ubwc_resources = !found;
+            if (!found) return false;
+        }
+        const auto rspan = relocs_by_cmd(idx);
         for (const auto &rel : rspan) {
             if ((rel.access_flags & 2u) != 0u &&
                 rel.resource_index < hdr.resource_count &&
@@ -2195,7 +2206,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 return rd.token;
             }
         }
-        for (const auto &rel : relocs_by_cmd[idx]) {
+        for (const auto &rel : relocs_by_cmd(idx)) {
             const auto &rd = resources[rel.resource_index];
             if (rd.gpu_addr.va != 0ULL && va >= rd.gpu_addr.va &&
                 va < rd.gpu_addr.va + rd.gpu_addr.size_bytes) {
@@ -2210,7 +2221,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
             return NM_EMIT_OK;
         }
         const auto &c = commands[idx];
-        const auto &c_relocs = relocs_by_cmd[idx];
+        const auto c_relocs = relocs_by_cmd(idx);
         for (uint32_t r = 0; r < c.resource_count; ++r) {
             NmEmitStatus rs = writer.add_bo_ref(resources[c.resource_start + r].token);
             if (rs != NM_EMIT_OK) return rs;
@@ -2232,7 +2243,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
             return 0u;
         }
         const auto &c = commands[idx];
-        const auto c_relocs = relocs_by_cmd[idx];
+        const auto c_relocs = relocs_by_cmd(idx);
         std::pair<uint64_t, uint32_t> stack_added[32];
         uint32_t stack_n = 0u;
         std::vector<std::pair<uint64_t, uint32_t>> heap_added;
@@ -2307,7 +2318,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                 if ((c.flags & NM_CMD_FLAG_HAS_UAV_WRITE) != 0u) {
                     f.unsafe_multitile_gmem = true;
                 } else if (hdr.reloc_count > 0u && !f.unsafe_multitile_gmem) {
-                    for (const auto &rel : relocs_by_cmd[j]) {
+                    for (const auto &rel : relocs_by_cmd(j)) {
                         if ((rel.access_flags & 2u) != 0u) {
                             f.unsafe_multitile_gmem = true;
                             break;
@@ -2525,8 +2536,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
                                           PassInnerState &pstate) -> NmEmitStatus {
         const auto &c = commands[idx];
-        const auto &c_relocs = relocs_by_cmd[idx];
-        const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
+        const uint32_t n_rel = lazy_relocs ? 0u : relocs_by_cmd(idx).len;
         const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
         NmEmitStatus rs = NM_EMIT_OK;
 
@@ -4098,8 +4108,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
         }
-        const auto &cmd_relocs = relocs_by_cmd[ci];
-        const uint32_t n_relocs = limits.skip_reloc_tables ? 0u : static_cast<uint32_t>(cmd_relocs.size());
+        const uint32_t n_relocs = limits.skip_reloc_tables ? 0u : relocs_by_cmd(ci).len;
         const uint32_t n_bos = limits.skip_reloc_tables ? 0u : (cmd.resource_count + n_relocs);
 
         auto attach_cmd_refs = [&]() -> NmEmitStatus {
@@ -5136,7 +5145,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 for (uint32_t r = 0; r < c.resource_count; ++r) {
                                     note_bo(resources[c.resource_start + r].token);
                                 }
-                                for (const auto &rel : relocs_by_cmd[j]) {
+                                for (const auto &rel : relocs_by_cmd(j)) {
                                     note_bo(resources[rel.resource_index].token);
                                     total_pass_relocs += 1u;
                                 }
@@ -5369,7 +5378,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     return true;
                                 }
                                 if (hdr.reloc_count > 0u) {
-                                    for (const auto &rel : relocs_by_cmd[j]) {
+                                    for (const auto &rel : relocs_by_cmd(j)) {
                                         // bit 1 = ACCESS_WRITE (prevents cross-tile RAW/WAW/WAR UAV hazards)
                                         if ((rel.access_flags & 2u) != 0u) {
                                             return true;
@@ -5468,7 +5477,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                         return true;
                                     }
                                 }
-                                for (const auto &rel : relocs_by_cmd[j]) {
+                                for (const auto &rel : relocs_by_cmd(j)) {
                                     const auto &rd = resources[rel.resource_index];
                                     if (range_overlaps_any(rd.gpu_addr.va, res_eff_size(rd), ranges)) {
                                         return true;
@@ -5794,7 +5803,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                             for (uint32_t r = 0; r < c.resource_count; ++r) {
                                                 note_cand_bo(resources[c.resource_start + r].token);
                                             }
-                                            for (const auto &rel : relocs_by_cmd[j]) {
+                                            for (const auto &rel : relocs_by_cmd(j)) {
                                                 note_cand_bo(resources[rel.resource_index].token);
                                                 cand_relocs += 1u;
                                             }
@@ -7716,7 +7725,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     for (uint32_t r = 0; r < c.resource_count; ++r) {
                                         note_unseen(resources[c.resource_start + r].token);
                                     }
-                                    for (const auto &rel : relocs_by_cmd[j]) {
+                                    for (const auto &rel : relocs_by_cmd(j)) {
                                         note_unseen(resources[rel.resource_index].token);
                                         pass_relocs += 1u;
                                     }
