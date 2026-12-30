@@ -46,8 +46,8 @@ extern thread_local bool t_debug_binning;   // the draws of a binning pass are b
 // NM_A740_WFI: comma list of r<hex reg> / o<hex pkt7 opcode>; a tiled draw body waits for idle before each of them.
 struct DebugWfi { bool any; std::array<uint8_t, 65536> reg; std::array<uint8_t, 256> op; uint8_t kind; };
 const DebugWfi &debug_wfi();
-// NM_A740_TILE: comma list of <b|e><w|s><n>; in the tile begin or end, wait before or leave out the n-th packet.
-struct DebugTile { bool any; std::array<uint8_t, 256> act[2]; };
+// NM_A740_TILE: comma list of <b|e|v|x><w|s><n>; in the tile begin or end, or the binning begin or end, wait before or leave out the n-th packet.
+struct DebugTile { bool any; std::array<uint8_t, 256> act[4]; static uint32_t stage(char c) { return c == 'e' ? 1u : c == 'v' ? 2u : c == 'x' ? 3u : 0u; } };
 const DebugTile &debug_tile();
 void debug_dump(const char *tag, const uint32_t *w, size_t n);
 
@@ -752,7 +752,7 @@ public:
         ~DebugStage() { w.debug_stage_ = 0; const uint32_t *p = w.direct_words_ ? w.direct_words_ : w.batch_.words.data(); debug_dump(tag, p + from, w.word_count() - from); }
     };
     bool debug_step() {
-        const uint8_t a = debug_tile().act[debug_stage_ == 'e'][debug_index_++ & 0xFFu];
+        const uint8_t a = debug_tile().act[DebugTile::stage(debug_stage_)][debug_index_++ & 0xFFu];
         if (a == 'w') debug_wait();
         return a == 's';
     }

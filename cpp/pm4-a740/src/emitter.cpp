@@ -12235,7 +12235,7 @@ const DebugTile &debug_tile() {
     static const DebugTile *t = [] {
         auto *d = new DebugTile{};
         for (const char *p = std::getenv("NM_A740_TILE"); p && *p; p = std::strchr(p, ','), p = p ? p + 1 : p) {
-            d->any = true; d->act[p[0] == 'e'][std::strtoul(p + 2, nullptr, 10) & 0xFFu] = static_cast<uint8_t>(p[1]);
+            d->any = true; d->act[DebugTile::stage(p[0])][std::strtoul(p + 2, nullptr, 10) & 0xFFu] = static_cast<uint8_t>(p[1]);
         }
         return d;
     }();

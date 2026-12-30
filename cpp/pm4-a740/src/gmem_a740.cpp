@@ -2373,6 +2373,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
+    IbWriter::DebugStage debug_stage(writer, 'v', "vbegin");
     // 1. Program A7XX VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
     NmEmitStatus st = emit_gmem_vsc_pseudo_regs(writer, vsc_bo_va, &vsc);
     if (st != NM_EMIT_OK) return st;
@@ -2485,6 +2486,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
                                         bool concurrent_bin) {
     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
 
+    IbWriter::DebugStage debug_stage(writer, 'x', "vend");
     // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
     const uint32_t dis_ds[3] = {
         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
@@ -2634,8 +2636,12 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
         }
     }
 
-    // Non-concurrent BR binning (CONCURRENT_BIN_DISABLE): do NOT emit BV-only RM7_BIN_VISIBILITY_END
-    // (Mesa tu_cmd_buffer.cc:3672 notes RM7_BIN_VISIBILITY_END is BV-only).
+    // The binning pass ends with this marker whether or not it ran concurrently (Mesa emit_binning_pass, tu6_tile_render_begin).
+    if (!writer.is_a750() && !concurrent_bin && !debug_listed("noend")) {
+        const uint32_t m_vis_end = pack_marker(RM7_BIN_VISIBILITY_END, false);
+        st = writer.emit_pkt7(CP_SET_MARKER, &m_vis_end, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
     return writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
 }
 
