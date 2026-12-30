@@ -2463,6 +2463,10 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     if (debug_listed("vpsbin")) {
         if ((st = writer.emit_reg32(VPC_PS_CNTL(A7XX, .numnonposvar = 0u, .primidloc = 255, .varying = false, .viewidloc = 255))) != NM_EMIT_OK) return st;
     }
+    if (!writer.is_a750() && !debug_listed("nobegin")) {
+        st = writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .fs_state = true));
+        if (st != NM_EMIT_OK) return st;
+    }
     if (!k_binfs) {
     st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
     if (st != NM_EMIT_OK) return st;

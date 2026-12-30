@@ -2564,7 +2564,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto sp_upd = SP_UPDATE_CNTL(
         A7XX,
         .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
-        .fs_state = !binning_only, .gfx_uav = true,
+        .fs_state = !binning_only || (!writer.is_a750() && !debug_listed("no9f")), .gfx_uav = true,
     );
 
     // ---- Vertex Shader (SP_VS_*) ----
@@ -3384,7 +3384,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
     const auto sp_upd = SP_UPDATE_CNTL(
         A7XX,
         .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
-        .fs_state = false, .gfx_uav = true,
+        .fs_state = !writer.is_a750() && !debug_listed("no9f"), .gfx_uav = true,
     );
 
     const auto vs_cntl0 = A6XX_SP_VS_CNTL_0(

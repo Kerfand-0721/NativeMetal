@@ -15639,7 +15639,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
                     saw_ps_ccfg = true;
                 }
                 if (reg == reg_sp_upd) {
-                    assert((val & bit_upd_fs) == 0u && "BINNING_PASS must never set SP_UPDATE_CNTL.fs_state=1");
+                    assert((val & bit_upd_fs) != 0u && "a binning pipeline clears queued FS state like a rendering one");
                     assert((val & bit_upd_vs) != 0u);
                     saw_sp_upd = true;
                 }
@@ -16054,7 +16054,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
             assert(reg != reg_ps_base && reg != reg_ps_base + 1u && "BINNING_PASS IB2 must NEVER write SP_PS_BASE");
             if (reg == reg_ps_cfg) assert((val & bit_ps_cfg_en) == 0u);
             if (reg == reg_ps_ccfg) assert((val & bit_ps_ccfg_en) == 0u);
-            if (reg == reg_sp_upd) assert((val & bit_upd_fs) == 0u);
+            if (reg == reg_sp_upd && (val & bit_upd_vs) != 0u) assert((val & bit_upd_fs) != 0u);
             if (reg == reg_vs_base) bin_vs_base_cnt += 1u;
         });
         assert(bin_sds_en == 0u && "BINNING_PASS IB2 must NEVER bind combined VS+FS SDS");
