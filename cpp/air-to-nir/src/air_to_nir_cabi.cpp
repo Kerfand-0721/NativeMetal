@@ -3,6 +3,7 @@
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/bitcode_reader.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
+#include "mtlb_index.hpp"
 #include "air_to_nir_internal.hpp"
 
 #include <algorithm>
@@ -35,6 +36,14 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
+// Mesa works around QCTDD11168486 (a draw loses its constants when ldc.k in an early preamble reaches c256, Mesa c6032750c902)
+// and keeps alias.tex out of predicated blocks (84f090168c2e): FD_QUIRK of newer versions, a recorded patch for older ones.
+#if defined(FD_HAS_EP_LDC_K_SYNC_QUIRK) || defined(FD_QUIRK)
+constexpr bool kA740ErrataFixed = true;
+#else
+constexpr bool kA740ErrataFixed = false;
+#endif
+
 bool early_preamble_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
@@ -46,9 +55,21 @@ bool early_preamble_disabled() {
 bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] != '\0') return e[0] != '0';
+        return kA740ErrataFixed;
     }();
     return sEnabled;
+}
+
+// Turnip predicates short branches on every a7xx (ir3_compiler.c:321). Adreno 750 showed corruption and a
+// hang with it (v276), so there it stays opt-in.
+bool predication_enabled(uint32_t chip_id) {
+    static const int sOverride = []() {
+        const char *e = std::getenv("NM_AIR_ENABLE_PREDICATION");
+        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    if (sOverride >= 0) return sOverride != 0;
+    return chip_id == NM_AIR_CHIP_ADRENO_740 && kA740ErrataFixed;
 }
 
 bool a740_preamble_consts_enabled() {
@@ -76,14 +97,15 @@ constexpr const char *kRevisionV34AliasRtNoPre =
 constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
+// Appended to nm_air_compiler_source_tag(), which carries the version.
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v42-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-v43-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v42-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-v43-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v42-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-v43-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v42-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-v43-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-dp4acc-fmatree-affhoist+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -154,7 +176,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -293,9 +315,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
-        // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
-        // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
-        // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+        // Turnip uses early preambles on Adreno 740 (freedreno_devices.py:803). They need the
+        // QCTDD11168486 workaround; NM_AIR_A740_EARLY_PREAMBLE=0/1 overrides. Both dev_info and
+        // dev_info_gfx inherit this setting.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
@@ -390,11 +412,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
                 ctx->ir3_nosalu->delay_slots.cat3_src2_read = 0;
             }
         }
-        // Keep hardware predt/predf predication disabled by default on A750 (v276 verified
-        // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); allow
-        // opt-in testing via NM_AIR_ENABLE_PREDICATION=1.
-        const char *en_pred = std::getenv("NM_AIR_ENABLE_PREDICATION");
-        if (!en_pred || en_pred[0] == '\0' || en_pred[0] == '0') {
+        if (!predication_enabled(chip_id)) {
             ctx->ir3->has_predication = false;
             ctx->ir3_safe->has_predication = false;
             if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
@@ -441,12 +459,25 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     std::free(compiler);
 }
 
+void nm_air_set_retry_instruction_limit(uint32_t instructions) {
+    nm::air::set_retry_instruction_limit(instructions);
+}
+
 int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
     if (!compiler) return 0;
 #ifdef NM_AIR_HAS_MESA
     return compiler->ir3 != nullptr ? 1 : 0;
 #else
     return 0;
+#endif
+}
+
+const char *nm_air_compiler_source_tag(void) {
+#define NM_AIR_VERSION "air-to-nir-v128" // raise it with every change of the generated code
+#ifdef NM_AIR_BUILD_ID
+    return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
+#else
+    return NM_AIR_VERSION;
 #endif
 }
 
@@ -619,7 +650,7 @@ const char *nm_air_compiler_revision(void) {
         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
         // with pre-merge disk caches.
-        std::string tag = "air-to-nir-v123-fsnosalu-tpcap" + std::to_string(fstpcap) +
+        std::string tag = std::string(nm_air_compiler_source_tag()) + "-fsnosalu-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -701,8 +732,9 @@ const char *nm_air_compiler_revision(void) {
         if (early_preamble_disabled()) tag += "-noep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
-        const size_t pos = base.find("-a750r3");
-        return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+        if (predication_enabled(NM_AIR_CHIP_ADRENO_740)) tag += "-a740pred";
+        if (predication_enabled(NM_AIR_CHIP_ADRENO_750)) tag += "-a750pred";
+        return tag + base;
     }();
     return sRev.c_str();
 }
@@ -786,6 +818,36 @@ void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
     std::free(funcs);
 }
 
+NmAirMtlbIndex *nm_air_mtlb_index_create(const uint8_t *metallib_bytes, size_t metallib_size) {
+    std::unique_ptr<NmAirMtlbIndex> owned;
+    if (!metallib_bytes || metallib_size == 0) return nullptr;
+    (void)nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned);
+    return owned.release();
+}
+
+void nm_air_mtlb_index_destroy(NmAirMtlbIndex *index) { delete index; }
+
+static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
+                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count);
+
+NmAirStatus nm_air_mtlb_index_list_function_constants(const NmAirMtlbIndex *index,
+                                                      const char *function_name,
+                                                      NmAirFuncConstInfo **out_fcs,
+                                                      uint32_t *out_count) {
+    if (!index || !out_fcs || !out_count) return NM_AIR_ERR_INVALID_ARGUMENT;
+    *out_fcs = nullptr;
+    *out_count = 0;
+    const nm::air::MtlbFunctionEntry *fe = nullptr;
+    if (function_name && function_name[0] != '\0') {
+        fe = index->find(function_name);
+    } else if (index->arc.functions.size() == 1) {
+        fe = &index->arc.functions[0];
+    }
+    if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+    if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) return NM_AIR_ERR_INVALID_BITCODE;
+    return list_function_constants(fe->bitcode_ptr, fe->bitcode_size, out_fcs, out_count);
+}
+
 NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
@@ -797,28 +859,22 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     *out_fcs = nullptr;
     *out_count = 0;
 
+    std::unique_ptr<NmAirMtlbIndex> owned;
+    if (const NmAirMtlbIndex *index = nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned)) {
+        return nm_air_mtlb_index_list_function_constants(index, function_name, out_fcs, out_count);
+    }
     const uint8_t *bc_ptr = nullptr;
     size_t bc_size = 0;
-    nm::air::MtlbArchive arc;
     std::string err;
-
-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
-        if (function_name && function_name[0] != '\0') {
-            fe = arc.find_function(function_name);
-        } else if (arc.functions.size() == 1) {
-            fe = &arc.functions[0];
-        }
-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
-        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            return NM_AIR_ERR_INVALID_BITCODE;
-        }
-        bc_ptr = fe->bitcode_ptr;
-        bc_size = fe->bitcode_size;
-    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+    if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
         return NM_AIR_ERR_INVALID_MTLB;
     }
+    return list_function_constants(bc_ptr, bc_size, out_fcs, out_count);
+}
 
+static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
+                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count) {
+    std::string err;
     struct FcListCache {
         std::mutex mu;
         std::unordered_map<std::string, std::vector<NmAirFuncConstInfo>> map;
@@ -827,10 +883,9 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     uint8_t bc_digest[32]{};
     nm::air::sha256_bytes(bc_ptr, bc_size, bc_digest);
     std::string fc_key;
-    fc_key.reserve(32u + sizeof(size_t) + 64u);
+    fc_key.reserve(32u + sizeof(size_t));
     fc_key.append(reinterpret_cast<const char *>(bc_digest), 32u);
     fc_key.append(reinterpret_cast<const char *>(&bc_size), sizeof(bc_size));
-    if (function_name) fc_key.append(function_name);
     {
         std::lock_guard<std::mutex> lk(fc_cache.mu);
         auto it = fc_cache.map.find(fc_key);
@@ -2763,6 +2818,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (std::getenv("NM_AIR_HARVEST_FC_LOG") && req->metallib_bytes && req->metallib_size > 0 &&
+        !lopts.binning_pass && req->global_addr_buffer_mask == 0u && req->ubo_spec_count == 0u) {
+        std::unique_ptr<NmAirMtlbIndex> owned;
+        const NmAirMtlbIndex *index =
+            nm::air::resolve_mtlb_index(req->metallib_index, req->metallib_bytes, req->metallib_size, owned);
+        if (index) {
+            const bool named = req->function_name && req->function_name[0] != '\0';
+            maybe_log_fc_harvest(req, index->arc,
+                                 named ? req->function_name
+                                       : (index->arc.functions.size() == 1 ? index->arc.functions[0].name : ""));
+        }
+    }
     return NM_AIR_OK;
 }
 
