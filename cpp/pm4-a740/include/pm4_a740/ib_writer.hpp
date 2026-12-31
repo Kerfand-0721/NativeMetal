@@ -411,6 +411,9 @@ public:
         // compute dispatch, blit, IB2 call, mode switch, or resolve event.
         switch (opcode) {
             case CP_SET_MARKER:
+                cs_marker_active_ =
+                    (count > 0u && payload &&
+                     (payload[0] & A6XX_CP_SET_MARKER_0_MODE__MASK) == A6XX_CP_SET_MARKER_0_MODE(RM6_COMPUTE));
                 if (count == 0u || !payload ||
                     (payload[0] & A6XX_CP_SET_MARKER_0_MODE__MASK) != A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)) {
                     invalidate_sysmem_fast_chain();
@@ -424,6 +427,8 @@ public:
                 invalidate_sysmem_fast_chain();
                 break;
             case CP_INDIRECT_BUFFER:
+                cs_marker_active_ = false;
+                cs_ndrange_valid_ = false;
                 invalidate_sysmem_fast_chain();
                 sysmem_mrt_dirty_mask_ = 0xFFu;
                 break;
@@ -723,6 +728,23 @@ public:
     // (SP_CS_CNTL_0, SP_CS_WGE_CNTL, SP_CS_WIE_CNTL_1) only when state changes.
     NmEmitStatus sync_compute_threadsize(bool thread128, uint32_t wg_tile_height = 0u,
                                          int wg_rast_z_first = -1);
+    // Shadow RM6_COMPUTE marker and SP_CS_NDRANGE_0..7 across consecutive compute dispatches.
+    [[nodiscard]] bool cs_marker_active() const { return cs_marker_active_; }
+    NmEmitStatus sync_compute_ndrange(uint32_t nd0_reg, const uint32_t ndrange[7],
+                                      uint32_t nd7_reg, uint32_t nd7_val) {
+        if (!cs_ndrange_valid_ || std::memcmp(cs_ndrange_cache_, ndrange, 7u * sizeof(uint32_t)) != 0) {
+            NmEmitStatus st = emit_pkt4(nd0_reg, ndrange, 7);
+            if (st != NM_EMIT_OK) return st;
+            std::memcpy(cs_ndrange_cache_, ndrange, 7u * sizeof(uint32_t));
+        }
+        if (!cs_ndrange_valid_ || cs_ndrange_cache_[7] != nd7_val) {
+            NmEmitStatus st = emit_pkt4(nd7_reg, &nd7_val, 1);
+            if (st != NM_EMIT_OK) return st;
+            cs_ndrange_cache_[7] = nd7_val;
+        }
+        cs_ndrange_valid_ = true;
+        return NM_EMIT_OK;
+    }
 
     // Finalize current segment and move out completed SegmentedBatch.
     NmEmitStatus finish(SegmentedBatch &out);
@@ -853,6 +875,9 @@ private:
     bool pass_has_ds_ = true;
     bool pass_has_uav_writes_ = true;
     PersistentComputeState compute_state_{};
+    bool cs_marker_active_ = false;
+    bool cs_ndrange_valid_ = false;
+    uint32_t cs_ndrange_cache_[8] = {};
     uint64_t gfx_bindless_va_[8] = {};
     NmResourceToken gfx_bindless_tokens_[8] = {};
     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
