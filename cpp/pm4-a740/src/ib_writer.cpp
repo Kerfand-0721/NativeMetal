@@ -236,6 +236,8 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     pass_has_ds_ = true;
     pass_has_uav_writes_ = true;
     compute_state_.valid = false;
+    cs_marker_active_ = false;
+    cs_ndrange_valid_ = false;
     std::memset(gfx_bindless_va_, 0, sizeof(gfx_bindless_va_));
     std::memset(gfx_bindless_tokens_, 0, sizeof(gfx_bindless_tokens_));
     seg_bo_index_.reset();
@@ -357,6 +359,8 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
             return st;
         }
         if (compute_state_.valid) {
+            cs_marker_active_ = false;
+            cs_ndrange_valid_ = false;
             batch_.segments.back().flags |= NM_IB_SEG_REQUIRES_STATE_RESTORE;
             st = add_bo_ref(compute_state_.shader_token);
             if (st != NM_EMIT_OK) {

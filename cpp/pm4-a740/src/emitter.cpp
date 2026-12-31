@@ -8672,11 +8672,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     if (st != NM_EMIT_OK) return st;
                 }
 
-                const uint32_t marker = pack_set_marker(RM6_COMPUTE);
-                st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
-                if (st != NM_EMIT_OK) return st;
+                if (!writer.cs_marker_active()) {
+                    const uint32_t marker = pack_set_marker(RM6_COMPUTE);
+                    st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+                    if (st != NM_EMIT_OK) return st;
+                }
 
-                // SP_CS_NDRANGE_0..6 (A7XX: 0xa9d4..0xa9da)
+                // SP_CS_NDRANGE_0..6 (A7XX: 0xa9d4..0xa9da) & SP_CS_NDRANGE_7 (0xa9df), shadowed per segment
                 const auto nd0 = SP_CS_NDRANGE_0(
                     A7XX,
                     .kerneldim = 3,
@@ -8693,17 +8695,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                     static_cast<uint32_t>(gsz), // GLOBALSIZE_Z
                     0,                          // GLOBALOFF_Z
                 };
-                st = writer.emit_pkt4(nd0.reg, ndrange, 7);
-                if (st != NM_EMIT_OK) return st;
-
-                // SP_CS_NDRANGE_7 (A7XX: 0xa9df): last workgroup size for unaligned dispatchThreads.
                 const auto nd7 = SP_CS_NDRANGE_7(
                     A7XX,
                     .localsizex = llx - 1,
                     .localsizey = lly - 1,
                     .localsizez = llz - 1,
                 );
-                st = writer.emit_reg32(nd7);
+                st = writer.sync_compute_ndrange(nd0.reg, ndrange, nd7.reg, static_cast<uint32_t>(nd7.value));
                 if (st != NM_EMIT_OK) return st;
 
                 const uint32_t my_cs_idx = batch_cs_dispatch_idx++;
