@@ -25095,6 +25095,8 @@ static NSArray *nm_v2_parse_mtlb_vertex_attributes(NSData *metallib, NSString *f
                 _name = resolvedName;
             }
             _metallibData = mtlb;
+            _cachedVertexAttributes = nil;
+            _cachedStageInputAttributes = nil;
             _pluginReturnData = retData;
             BOOL hashZero = YES;
             for (size_t i = 0; i < sizeof(_bitCodeHash); ++i) {
@@ -26336,17 +26338,19 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_device = src->_device;
     fn->_parentLibrary = src->_parentLibrary;
     fn->_isOpenCL = src->_isOpenCL;
-    fn->_name = [src->_name copy];
-    fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
-    fn->_options = src->_options;
-    fn->_metallibData = src->_metallibData;
     fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     NMV2_LOCK(src) {
+        fn->_options = src->_options;
+        fn->_name = [src->_name copy];
+        fn->_specializedName = [src->_specializedName copy];
+        fn->_metallibData = src->_metallibData;
         fn->_appleFunction = src->_appleFunction;
+        fn->_cachedVertexAttributes = src->_cachedVertexAttributes;
+        fn->_cachedStageInputAttributes = src->_cachedStageInputAttributes;
         fn->_glirData = src->_glirData;
         fn->_glirPluginData = src->_glirPluginData;
         fn->_pluginReturnData = src->_pluginReturnData;
@@ -26802,9 +26806,16 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     if (fn && [fn isKindOfClass:[NMV2Function class]]) {
         NMV2Function *nvFn = (NMV2Function *)fn;
-        nvFn->_options = descriptor.options;
-        if (descriptor.specializedName && descriptor.specializedName.length > 0) {
-            nvFn->_specializedName = [descriptor.specializedName copy];
+        NMV2_LOCK(nvFn) {
+            nvFn->_options = descriptor.options;
+            NSString *alias = descriptor.specializedName;
+            if (alias.length > 0) {
+                if (![alias isEqualToString:(nvFn->_specializedName ?: nvFn->_name)]) {
+                    nvFn->_cachedVertexAttributes = nil;
+                    nvFn->_cachedStageInputAttributes = nil;
+                }
+                nvFn->_specializedName = [alias copy];
+            }
         }
     }
     return fn;
