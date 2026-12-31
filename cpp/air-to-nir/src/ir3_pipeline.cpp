@@ -2523,15 +2523,14 @@ void lower_ssbo_aligned_offset_shift(nir_shader *nir) {
 }
 
 // A read-only buffer load may be reordered when nothing in the shader writes memory
-// (a write through another binding could alias it). Per-slot promotion of explicitly
-// ACCESS_NON_WRITEABLE loads on unwritten slots is enabled by default when there are
-// no device barriers or unknown/global writes (disable via NM_AIR_RO_SSBO_ISAM=0).
-// For Compute shaders, require loop reuse or multi-tap spatial reuse (>= 2 static loads)
-// so 1:1 streaming arrays (e.g. Particle Physics) stay on LSU ldib without TP L1 thrashing.
+// (a write through another binding could alias it). Optional opt-in NM_AIR_RO_SSBO_ISAM=1
+// allows per-slot promotion of explicitly ACCESS_NON_WRITEABLE loads on unwritten slots
+// when there are no device barriers or unknown/global writes (default OFF for alias soundness,
+// e.g. Unity/Genshin Impact shaders binding aliased ranges of the same MTLBuffer/MTLHeap).
 void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
     static const bool s_optin_per_slot = []() {
         const char *e = std::getenv("NM_AIR_RO_SSBO_ISAM");
-        return !e || e[0] == '\0' || e[0] != '0';
+        return e && e[0] == '1';
     }();
     bool has_any_write = false;
     bool has_device_barrier = false;
