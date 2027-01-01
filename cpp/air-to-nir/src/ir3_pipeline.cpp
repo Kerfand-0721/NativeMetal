@@ -11916,7 +11916,9 @@ bool opt_reassociate_fma_reduction_chains(nir_shader *nir) {
     struct FmaStep {
         nir_alu_instr *add_instr;
         nir_def *a;
+        uint8_t a_swz;
         nir_def *m;
+        uint8_t m_swz;
         nir_def *acc;
     };
 
@@ -11926,35 +11928,42 @@ bool opt_reassociate_fma_reduction_chains(nir_shader *nir) {
             return false;
         }
         if (ins->op == nir_op_ffma || ins->op == nir_op_fmad) {
-            if (ins->src[0].swizzle[0] != 0u || ins->src[1].swizzle[0] != 0u ||
-                ins->src[2].swizzle[0] != 0u) {
+            if (ins->src[2].swizzle[0] != 0u) {
                 return false;
             }
-            out = {ins, ins->src[0].src.ssa, ins->src[1].src.ssa, ins->src[2].src.ssa};
+            out = {ins,
+                   ins->src[0].src.ssa, ins->src[0].swizzle[0],
+                   ins->src[1].src.ssa, ins->src[1].swizzle[0],
+                   ins->src[2].src.ssa};
             return true;
         }
         if (ins->op == nir_op_fadd) {
-            if (ins->src[0].swizzle[0] != 0u || ins->src[1].swizzle[0] != 0u) return false;
-            auto is_local_fmul = [&](nir_def *d) -> nir_alu_instr * {
+            auto is_local_fmul = [&](nir_def *d, uint8_t swz) -> nir_alu_instr * {
+                if (swz != 0u) return nullptr;
                 nir_instr *di = d ? nir_def_instr(d) : nullptr;
                 if (!di || di->block != blk || di->type != nir_instr_type_alu) return nullptr;
                 nir_alu_instr *ma = nir_instr_as_alu(di);
                 if (ma->op != nir_op_fmul || nir_alu_instr_is_exact(ma) ||
                     ma->def.bit_size != ins->def.bit_size || ma->def.num_components != 1u ||
-                    ma->src[0].swizzle[0] != 0u || ma->src[1].swizzle[0] != 0u ||
                     !list_is_singular(&ma->def.uses)) {
                     return nullptr;
                 }
                 return ma;
             };
-            nir_alu_instr *m0 = is_local_fmul(ins->src[0].src.ssa);
-            nir_alu_instr *m1 = is_local_fmul(ins->src[1].src.ssa);
-            if (m0 && !m1) {
-                out = {ins, m0->src[0].src.ssa, m0->src[1].src.ssa, ins->src[1].src.ssa};
+            nir_alu_instr *m0 = is_local_fmul(ins->src[0].src.ssa, ins->src[0].swizzle[0]);
+            nir_alu_instr *m1 = is_local_fmul(ins->src[1].src.ssa, ins->src[1].swizzle[0]);
+            if (m0 && !m1 && ins->src[1].swizzle[0] == 0u) {
+                out = {ins,
+                       m0->src[0].src.ssa, m0->src[0].swizzle[0],
+                       m0->src[1].src.ssa, m0->src[1].swizzle[0],
+                       ins->src[1].src.ssa};
                 return true;
             }
-            if (m1 && !m0) {
-                out = {ins, m1->src[0].src.ssa, m1->src[1].src.ssa, ins->src[0].src.ssa};
+            if (m1 && !m0 && ins->src[0].swizzle[0] == 0u) {
+                out = {ins,
+                       m1->src[0].src.ssa, m1->src[0].swizzle[0],
+                       m1->src[1].src.ssa, m1->src[1].swizzle[0],
+                       ins->src[0].src.ssa};
                 return true;
             }
         }
@@ -12015,19 +12024,24 @@ bool opt_reassociate_fma_reduction_chains(nir_shader *nir) {
                 // Emit 4 interleaved accumulators right before `tail` (all operands already dominate).
                 b.cursor = nir_before_instr(&tail->instr);
                 b.fp_math_ctrl = nir_fp_fast_math;
-                auto emit_fma = [&](nir_def *a, nir_def *m, nir_def *c) -> nir_def * {
+                auto scalar_op = [&](nir_def *d, uint8_t swz) -> nir_def * {
+                    return (d->num_components == 1u && swz == 0u) ? d : nir_channel(&b, d, swz);
+                };
+                auto emit_fma = [&](const FmaStep &s, nir_def *c) -> nir_def * {
+                    nir_def *a = scalar_op(s.a, s.a_swz);
+                    nir_def *m = scalar_op(s.m, s.m_swz);
                     if (tail->op == nir_op_fmad) return nir_fmad(&b, a, m, c);
                     if (tail->op == nir_op_ffma) return nir_ffma(&b, a, m, c);
                     return nir_fadd(&b, nir_fmul(&b, a, m), c);
                 };
                 nir_def *lanes[4];
-                lanes[0] = emit_fma(chain[0].a, chain[0].m, chain[0].acc);
-                lanes[1] = nir_fmul(&b, chain[1].a, chain[1].m);
-                lanes[2] = nir_fmul(&b, chain[2].a, chain[2].m);
-                lanes[3] = nir_fmul(&b, chain[3].a, chain[3].m);
+                lanes[0] = emit_fma(chain[0], chain[0].acc);
+                lanes[1] = nir_fmul(&b, scalar_op(chain[1].a, chain[1].a_swz), scalar_op(chain[1].m, chain[1].m_swz));
+                lanes[2] = nir_fmul(&b, scalar_op(chain[2].a, chain[2].a_swz), scalar_op(chain[2].m, chain[2].m_swz));
+                lanes[3] = nir_fmul(&b, scalar_op(chain[3].a, chain[3].a_swz), scalar_op(chain[3].m, chain[3].m_swz));
                 for (size_t k = 4u; k < chain.size(); ++k) {
                     const size_t l = k & 3u;
-                    lanes[l] = emit_fma(chain[k].a, chain[k].m, lanes[l]);
+                    lanes[l] = emit_fma(chain[k], lanes[l]);
                 }
                 nir_def *sum01 = nir_fadd(&b, lanes[0], lanes[1]);
                 nir_def *sum23 = nir_fadd(&b, lanes[2], lanes[3]);
