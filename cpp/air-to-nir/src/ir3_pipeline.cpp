@@ -3857,7 +3857,7 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
     if (!inspect(&loop->body, true)) return false;
     const unsigned max_instr = ro_only ? 36u : 48u;
     if (top_exits.size() != 1 || (!allow_pure_alu && load_cnt == 0u) || load_cnt > max_loads ||
-        instr_cnt < 3u || instr_cnt > max_instr) return false;
+        instr_cnt < (allow_pure_alu ? 2u : 3u) || instr_cnt > max_instr) return false;
     out_exit_if = top_exits[0];
 
     nir_cf_node *next_after_if = nir_cf_node_next(&out_exit_if->cf_node);
@@ -4066,9 +4066,9 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
         scan(&loop->body);
         if (bad) return false;
         if (has_buf_load) return !is_frag_stage;
-        // Allow pure-ALU loops (compute & fragment) with small body (<= 40 non-const instrs)
+        // Allow pure-ALU loops (compute & fragment) with small body (2..40 non-const instrs)
         // when trip count is a compile-time constant >= 16 (checked below).
-        if (out_nonconst_ops >= 4u && out_nonconst_ops <= 40u) {
+        if (out_nonconst_ops >= 2u && out_nonconst_ops <= 40u) {
             out_pure_alu = true;
             return true;
         }
@@ -4145,6 +4145,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             uint32_t step_val = 0;
             uint32_t step_shift = 0;
             bool cmp_pre_inc = false;
+            bool is_countdown = false;
             nir_foreach_phi (phi, header_blk) {
                 if (phi->def.bit_size != 32 || phi->def.num_components != 1) continue;
                 if (exec_list_length(&phi->srcs) != 2) continue;
@@ -4164,7 +4165,17 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 if (balu->src[0].src.ssa == &phi->def) sdef = balu->src[1].src.ssa;
                 else if (balu->src[1].src.ssa == &phi->def) sdef = balu->src[0].src.ssa;
                 if (!sdef || nir_def_instr(sdef)->type != nir_instr_type_load_const) continue;
-                uint32_t sv = nir_instr_as_load_const(nir_def_instr(sdef))->value[0].u32;
+                const int32_t sv_signed = nir_instr_as_load_const(nir_def_instr(sdef))->value[0].i32;
+                bool countdown = false;
+                uint32_t sv = 0;
+                if (sv_signed > 0) {
+                    sv = static_cast<uint32_t>(sv_signed);
+                } else if (sv_signed < 0 && sv_signed >= -1024) {
+                    countdown = true;
+                    sv = static_cast<uint32_t>(-sv_signed);
+                } else {
+                    continue;
+                }
                 if (sv == 0 || sv > 1024 || (sv & (sv - 1u)) != 0u) continue;
 
                 bool is_pre_inc = false;
@@ -4185,6 +4196,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 step_val = sv;
                 step_shift = static_cast<uint32_t>(__builtin_ctz(sv));
                 cmp_pre_inc = is_pre_inc;
+                is_countdown = countdown;
                 break;
             }
             if (!matched_phi) continue;
@@ -4197,15 +4209,21 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                                                                   pure_alu_nonconst_ops)) continue;
 
             // Check if trip count is a known compile-time constant (enables zero-tail unroll
-            // for bottom-tested post-increment ieq/ine loops and gates pure-ALU unrolling).
+            // for bottom-tested post-increment/decrement ieq/ine loops and gates pure-ALU unrolling).
             bool has_const_trips = false;
             uint32_t const_trips_val = 0u;
             if (nir_def_instr(init_def) && nir_def_instr(init_def)->type == nir_instr_type_load_const &&
                 nir_def_instr(rhs) && nir_def_instr(rhs)->type == nir_instr_type_load_const) {
                 const uint32_t init_u = nir_instr_as_load_const(nir_def_instr(init_def))->value[0].u32;
                 const uint32_t rhs_u = nir_instr_as_load_const(nir_def_instr(rhs))->value[0].u32;
-                if (rhs_u > init_u && ((rhs_u - init_u) % step_val) == 0u) {
+                if (!is_countdown && rhs_u > init_u && ((rhs_u - init_u) % step_val) == 0u) {
                     const uint32_t t = (rhs_u - init_u) / step_val;
+                    if (t >= 16u && t <= 4096u) {
+                        has_const_trips = true;
+                        const_trips_val = t;
+                    }
+                } else if (is_countdown && init_u > rhs_u && ((init_u - rhs_u) % step_val) == 0u) {
+                    const uint32_t t = (init_u - rhs_u) / step_val;
                     if (t >= 16u && t <= 4096u) {
                         has_const_trips = true;
                         const_trips_val = t;
@@ -4224,8 +4242,12 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 if (!is_frag_stage && pure_alu_sfu_ops == 0u && pure_alu_nonconst_ops <= 24u &&
                     const_trips_val >= 32u && (const_trips_val & 7u) == 0u) {
                     unroll_k = 8u;
-                } else if (is_frag_stage && pure_alu_sfu_ops <= 1u && pure_alu_nonconst_ops <= 24u &&
-                           const_trips_val >= 16u && (const_trips_val & 3u) == 0u) {
+                } else if (is_frag_stage &&
+                           ((pure_alu_sfu_ops <= 1u && pure_alu_nonconst_ops <= 24u &&
+                             const_trips_val >= 16u) ||
+                            (pure_alu_sfu_ops <= 3u && pure_alu_nonconst_ops <= 28u &&
+                             const_trips_val >= 32u)) &&
+                           (const_trips_val & 3u) == 0u) {
                     unroll_k = 4u;
                 } else if (pure_alu_sfu_ops > 0u || is_frag_stage || (const_trips_val & 3u) != 0u) {
                     if ((const_trips_val & 1u) != 0u) continue;
@@ -4288,7 +4310,19 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 return nir_u2u32(&b, nir_ushr_imm(&b, num64, step_shift));
             };
             nir_def *trips = nullptr;
-            if (bottom_tested && !cmp_pre_inc) {
+            if (is_countdown) {
+                if (has_const_trips &&
+                    ((cmp_op == nir_op_ieq && break_when_true) ||
+                     (cmp_op == nir_op_ine && !break_when_true))) {
+                    if (bottom_tested && !cmp_pre_inc) {
+                        trips = nir_imm_int(&b, static_cast<int>(const_trips_val));
+                    } else if (!bottom_tested) {
+                        trips = nir_imm_int(&b, static_cast<int>(const_trips_val));
+                    } else if (bottom_tested && cmp_pre_inc && step_val == 1u) {
+                        trips = nir_imm_int(&b, static_cast<int>(const_trips_val + 1u));
+                    }
+                }
+            } else if (bottom_tested && !cmp_pre_inc) {
                 if (has_const_trips &&
                     ((cmp_op == nir_op_ieq && break_when_true) ||
                      (cmp_op == nir_op_ine && !break_when_true))) {
@@ -4336,7 +4370,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             }
             if (!trips) continue;
 
-            const uint32_t unroll_shift = (unroll_k == 2u) ? 1u : 2u;
+            const uint32_t unroll_shift = (unroll_k == 8u) ? 3u : ((unroll_k == 2u) ? 1u : 2u);
             nir_def *rem_quads = nir_ushr_imm(&b, trips, unroll_shift);
             nir_def *rem_tail = nir_iand_imm(&b, trips, unroll_k - 1u);
 
@@ -7440,8 +7474,8 @@ void fold_sqrt_with_rsq(nir_shader *nir) {
                 return false;
         }
     };
-    auto is_strictly_pos_float = [&](nir_def *d) -> bool {
-        if (!d) return false;
+    auto is_strictly_pos_float = [&](auto &self, nir_def *d, int depth) -> bool {
+        if (!d || depth > 4) return false;
         if (is_const_pos(d, true)) return true;
         nir_instr *ins = nir_def_instr(d);
         if (!ins || ins->type != nir_instr_type_alu) return false;
@@ -7450,21 +7484,22 @@ void fold_sqrt_with_rsq(nir_shader *nir) {
             return is_const_pos(a->src[0].src.ssa, true) || is_const_pos(a->src[1].src.ssa, true);
         }
         if (a->op == nir_op_fadd) {
-            return (is_const_pos(a->src[0].src.ssa, true) &&
+            return (self(self, a->src[0].src.ssa, depth + 1) &&
                     is_nonneg_float(is_nonneg_float, a->src[1].src.ssa, 0)) ||
-                   (is_const_pos(a->src[1].src.ssa, true) &&
+                   (self(self, a->src[1].src.ssa, depth + 1) &&
                     is_nonneg_float(is_nonneg_float, a->src[0].src.ssa, 0));
         }
         if (a->op == nir_op_ffma) {
             return (a->src[0].src.ssa == a->src[1].src.ssa &&
                     a->src[0].swizzle[0] == a->src[1].swizzle[0]) &&
-                   is_const_pos(a->src[2].src.ssa, true);
+                   self(self, a->src[2].src.ssa, depth + 1);
         }
         return false;
     };
 
     uint32_t folded_fast = 0u;
     uint32_t folded_guarded = 0u;
+    uint32_t folded_rcp = 0u;
     nir_foreach_function_impl (impl, nir) {
         nir_metadata_require(impl, nir_metadata_dominance);
         // Key: (src_ssa, swizzle_comp, bit_size) -> list of scalar frsq instructions.
@@ -7505,9 +7540,15 @@ void fold_sqrt_with_rsq(nir_shader *nir) {
             nir_foreach_instr_safe (instr, block) {
                 if (instr->type != nir_instr_type_alu) continue;
                 nir_alu_instr *sq = nir_instr_as_alu(instr);
-                if (sq->op != nir_op_fsqrt || nir_alu_instr_is_exact(sq)) continue;
+                if ((sq->op != nir_op_fsqrt && sq->op != nir_op_frcp) || nir_alu_instr_is_exact(sq)) continue;
                 if (sq->def.num_components != 1u ||
                     (sq->def.bit_size != 32u && sq->def.bit_size != 16u)) continue;
+                if (sq->op == nir_op_frcp &&
+                    !(sq->src[0].src.ssa->num_components == 1u &&
+                      (is_strictly_pos_float(is_strictly_pos_float, sq->src[0].src.ssa, 0) ||
+                       is_nonneg_float(is_nonneg_float, sq->src[0].src.ssa, 0)))) {
+                    continue;
+                }
                 RsqKey key{sq->src[0].src.ssa, sq->src[0].swizzle[0], static_cast<uint8_t>(sq->def.bit_size)};
                 auto it = rsq_map.find(key);
                 if (it == rsq_map.end()) continue;
@@ -7532,16 +7573,23 @@ void fold_sqrt_with_rsq(nir_shader *nir) {
                     instr_ord[&best_rsq->instr] = instr_ord[&sq->instr] - 1u;
                 }
                 b.cursor = nir_before_instr(&sq->instr);
-                nir_def *x = nir_channel(&b, sq->src[0].src.ssa, sq->src[0].swizzle[0]);
-                nir_def *prod = nir_fmul(&b, x, &best_rsq->def);
-                nir_def *rep = prod;
-                if (sq->src[0].src.ssa->num_components == 1u && is_strictly_pos_float(sq->src[0].src.ssa)) {
-                    ++folded_fast;
+                nir_def *rep = nullptr;
+                if (sq->op == nir_op_frcp) {
+                    rep = nir_fmul(&b, &best_rsq->def, &best_rsq->def);
+                    ++folded_rcp;
                 } else {
-                    nir_def *zero = nir_imm_floatN_t(&b, 0.0, sq->def.bit_size);
-                    nir_def *pos = nir_flt(&b, zero, x);
-                    rep = nir_bcsel(&b, pos, prod, zero);
-                    ++folded_guarded;
+                    nir_def *x = nir_channel(&b, sq->src[0].src.ssa, sq->src[0].swizzle[0]);
+                    nir_def *prod = nir_fmul(&b, x, &best_rsq->def);
+                    rep = prod;
+                    if (sq->src[0].src.ssa->num_components == 1u &&
+                        is_strictly_pos_float(is_strictly_pos_float, sq->src[0].src.ssa, 0)) {
+                        ++folded_fast;
+                    } else {
+                        nir_def *zero = nir_imm_floatN_t(&b, 0.0, sq->def.bit_size);
+                        nir_def *pos = nir_flt(&b, zero, x);
+                        rep = nir_bcsel(&b, pos, prod, zero);
+                        ++folded_guarded;
+                    }
                 }
                 nir_def_rewrite_uses(&sq->def, rep);
                 nir_instr_remove(&sq->instr);
@@ -7552,11 +7600,11 @@ void fold_sqrt_with_rsq(nir_shader *nir) {
             nir_progress(true, impl, nir_metadata_control_flow);
         }
     }
-    if (folded_fast + folded_guarded > 0u) {
+    if (folded_fast + folded_guarded + folded_rcp > 0u) {
         nir_opt_dce(nir);
         if (s_log) {
-            std::fprintf(stderr, "[NM-AIR] SQRT-RSQ-FOLD stg=%u fast=%u guarded=%u\n",
-                         static_cast<unsigned>(nir->info.stage), folded_fast, folded_guarded);
+            std::fprintf(stderr, "[NM-AIR] SQRT-RSQ-FOLD stg=%u fast=%u guarded=%u rcp=%u\n",
+                         static_cast<unsigned>(nir->info.stage), folded_fast, folded_guarded, folded_rcp);
         }
     }
 }
@@ -8326,6 +8374,25 @@ void fold_half_integer_pow(nir_shader *nir) {
                 } else if (exp_c == 4.0) {
                     nir_def *x2 = nir_fmul(&b, x, x);
                     rep = nir_fmul(&b, x2, x2);
+                } else if (exp_c >= 5.0 && exp_c <= 128.0 && exp_c == std::floor(exp_c)) {
+                    const uint32_t n = static_cast<uint32_t>(exp_c);
+                    const uint32_t muls = (31u - static_cast<uint32_t>(__builtin_clz(n))) +
+                                          static_cast<uint32_t>(__builtin_popcount(n)) - 1u;
+                    if (muls <= 7u) {
+                        nir_def *base = x;
+                        nir_def *acc = nullptr;
+                        uint32_t rem = n;
+                        while (rem > 0u) {
+                            if (rem & 1u) {
+                                acc = acc ? nir_fmul(&b, acc, base) : base;
+                            }
+                            rem >>= 1u;
+                            if (rem > 0u) {
+                                base = nir_fmul(&b, base, base);
+                            }
+                        }
+                        rep = acc;
+                    }
                 }
                 if (rep) {
                     nir_def_replace(&alu->def, rep);
