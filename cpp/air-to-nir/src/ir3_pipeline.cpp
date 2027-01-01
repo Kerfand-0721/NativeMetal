@@ -10260,6 +10260,129 @@ void loop_iv_strength_reduce(nir_shader *nir) {
                 ++total_reduced;
                 impl_progress = true;
             }
+
+            // Runtime-stride 2D IV strength reduction: for a linear header IV `phi = (init, phi + K)`
+            // (e.g. `t*16` after the constant-stride pass above), rewrite `imul(phi, inv_stride)` or
+            // `imul(iadd(phi, inv_off), inv_stride)` (e.g. `(t*16 + tid.y) * N` in tiled GEMM/conv)
+            // into a companion accumulator `acc = ( (init + inv_off) * inv_stride, acc + K * inv_stride )`.
+            // Eliminates 32-bit `mull.u + 2x madsh.m16` inside the hot loop and reduces register pressure.
+            uint32_t runtime_iv_added = 0u;
+            std::vector<nir_phi_instr *> rt_phis;
+            nir_foreach_phi (phi, header) {
+                if (phi->def.num_components == 1u && phi->def.bit_size == 32u) {
+                    rt_phis.push_back(phi);
+                }
+            }
+            for (nir_phi_instr *phi : rt_phis) {
+                if (runtime_iv_added >= 4u) break;
+                nir_def *init_def = nullptr;
+                nir_def *back_def = nullptr;
+                nir_block *back_pred = nullptr;
+                unsigned src_count = 0u;
+                nir_foreach_phi_src (psrc, phi) {
+                    ++src_count;
+                    if (psrc->pred == preheader) {
+                        init_def = psrc->src.ssa;
+                    } else if (is_inside_loop(psrc->pred, loop)) {
+                        back_def = psrc->src.ssa;
+                        back_pred = psrc->pred;
+                    }
+                }
+                if (src_count != 2u || !init_def || !back_def || !back_pred) continue;
+                nir_instr *step_ins = nir_def_instr(back_def);
+                if (!step_ins || step_ins->type != nir_instr_type_alu ||
+                    !is_inside_loop(step_ins->block, loop)) continue;
+                nir_alu_instr *step_alu = nir_instr_as_alu(step_ins);
+                if (step_alu->op != nir_op_iadd ||
+                    step_alu->src[0].swizzle[0] != 0u || step_alu->src[1].swizzle[0] != 0u) continue;
+                uint32_t step_k = 0u;
+                if (step_alu->src[0].src.ssa == &phi->def && match_const_u32(step_alu->src[1].src.ssa, step_k)) {
+                    // ok
+                } else if (step_alu->src[1].src.ssa == &phi->def && match_const_u32(step_alu->src[0].src.ssa, step_k)) {
+                    // ok
+                } else {
+                    continue;
+                }
+                if (step_k == 0u) continue;
+
+                struct RtMulCand {
+                    nir_alu_instr *mul_alu;
+                    nir_def *inv_off;    // nullptr if direct imul(phi, stride)
+                    nir_def *inv_stride;
+                };
+                std::vector<RtMulCand> cands;
+                auto check_mul_user = [&](nir_alu_instr *mu, nir_def *lhs_def, nir_def *inv_off) {
+                    if (!mu || mu->op != nir_op_imul || mu->def.num_components != 1u ||
+                        mu->def.bit_size != 32u || !is_inside_loop(mu->instr.block, loop) ||
+                        mu->src[0].swizzle[0] != 0u || mu->src[1].swizzle[0] != 0u) {
+                        return;
+                    }
+                    nir_def *stride = nullptr;
+                    if (mu->src[0].src.ssa == lhs_def) stride = mu->src[1].src.ssa;
+                    else if (mu->src[1].src.ssa == lhs_def) stride = mu->src[0].src.ssa;
+                    if (!stride || !is_def_outside_loop(stride, loop)) return;
+                    uint32_t sc = 0u;
+                    if (match_const_u32(stride, sc)) return; // constant strides handled above
+                    cands.push_back({mu, inv_off, stride});
+                };
+
+                nir_foreach_use (u, &phi->def) {
+                    nir_instr *ui = nir_src_use_instr(u);
+                    if (!ui || ui->type != nir_instr_type_alu || !is_inside_loop(ui->block, loop)) continue;
+                    nir_alu_instr *ua = nir_instr_as_alu(ui);
+                    if (ua->op == nir_op_imul) {
+                        check_mul_user(ua, &phi->def, nullptr);
+                    } else if (ua->op == nir_op_iadd && ua != step_alu &&
+                               ua->def.num_components == 1u && ua->def.bit_size == 32u &&
+                               ua->src[0].swizzle[0] == 0u && ua->src[1].swizzle[0] == 0u) {
+                        nir_def *other = (ua->src[0].src.ssa == &phi->def) ? ua->src[1].src.ssa : ua->src[0].src.ssa;
+                        if (other && is_def_outside_loop(other, loop)) {
+                            nir_foreach_use (u2, &ua->def) {
+                                nir_instr *ui2 = nir_src_use_instr(u2);
+                                if (ui2 && ui2->type == nir_instr_type_alu) {
+                                    check_mul_user(nir_instr_as_alu(ui2), &ua->def, other);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (const RtMulCand &c : cands) {
+                    if (runtime_iv_added >= 4u) break;
+                    b.cursor = nir_after_block_before_jump(preheader);
+                    auto mat_pre = [&](nir_def *d) -> nir_def * {
+                        uint32_t cv = 0u;
+                        return match_const_u32(d, cv) ? nir_imm_int(&b, static_cast<int>(cv)) : d;
+                    };
+                    nir_def *init_m = mat_pre(init_def);
+                    nir_def *stride_m = mat_pre(c.inv_stride);
+                    nir_def *base = init_m;
+                    if (c.inv_off) {
+                        nir_def *off_m = mat_pre(c.inv_off);
+                        uint32_t ic = 0u;
+                        base = (match_const_u32(init_def, ic) && ic == 0u) ? off_m : nir_iadd(&b, init_m, off_m);
+                    }
+                    nir_def *acc_init = nir_imul(&b, base, stride_m);
+                    nir_def *acc_step = (step_k == 1u)
+                        ? stride_m
+                        : (((step_k & (step_k - 1u)) == 0u)
+                            ? nir_ishl_imm(&b, stride_m, static_cast<unsigned>(__builtin_ctz(step_k)))
+                            : nir_imul_imm(&b, stride_m, step_k));
+
+                    nir_phi_instr *acc_phi = nir_phi_instr_create(nir);
+                    nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+                    b.cursor = nir_before_instr(&step_alu->instr);
+                    nir_def *acc_next = nir_iadd(&b, &acc_phi->def, acc_step);
+                    nir_phi_instr_add_src(acc_phi, preheader, acc_init);
+                    nir_phi_instr_add_src(acc_phi, back_pred, acc_next);
+                    nir_instr_insert_before(&phi->instr, &acc_phi->instr);
+
+                    nir_def_replace(&c.mul_alu->def, &acc_phi->def);
+                    ++runtime_iv_added;
+                    ++total_reduced;
+                    impl_progress = true;
+                }
+            }
         }
         if (impl_progress) {
             nir_progress(true, impl, nir_metadata_control_flow);
