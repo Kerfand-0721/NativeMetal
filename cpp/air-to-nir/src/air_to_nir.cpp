@@ -9260,16 +9260,18 @@ private:
         if (starts_with(op, "air.asin.") && a0()) {
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
+            const double eps = (bs == 16u) ? 1e-4 : 1e-20;
             nir_def *inv_denom = nir_frsq(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                        nir_imm_floatN_t(&b_, 1e-20, bs)));
+                                                        nir_imm_floatN_t(&b_, eps, bs)));
             out.ssa = build_atan(nir_fmul(&b_, x, inv_denom));
             return true;
         }
         if (starts_with(op, "air.acos.") && a0()) {
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
+            const double eps = (bs == 16u) ? 1e-4 : 1e-20;
             nir_def *inv_denom = nir_frsq(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                        nir_imm_floatN_t(&b_, 1e-20, bs)));
+                                                        nir_imm_floatN_t(&b_, eps, bs)));
             out.ssa = nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), build_atan(nir_fmul(&b_, x, inv_denom)));
             return true;
         }

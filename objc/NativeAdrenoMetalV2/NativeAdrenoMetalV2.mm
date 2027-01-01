@@ -1557,18 +1557,14 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
 
 // Chip-aware Shared-RT UBWC 4.0 policy:
 // Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
-// Default OFF on macOS Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
+// Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Unity MTLStorageModeShared render targets
 // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
-// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON). Default ON on A750
-// and on iOS Adreno 740 (verified 11/11 UniXNU-Bench pass, +30% IOSurface blit, +58% mesh throughput).
+// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
         return (strcmp(e, "0") == 0) ? YES : NO;
     }
-#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
-    if (chipId == NM_ADRENO740_CHIP_ID) return YES;
-#endif
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
 #if NM_V2_HAS_AIR_COMPILER
