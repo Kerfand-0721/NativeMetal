@@ -56,7 +56,7 @@ bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
         if (e && e[0] != '\0') return e[0] != '0';
-        return true;
+        return kA740ErrataFixed;
     }();
     return sEnabled;
 }
@@ -472,7 +472,7 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_source_tag(void) {
-#define NM_AIR_VERSION "air-to-nir-v151" // raise it with every change of the generated code
+#define NM_AIR_VERSION "air-to-nir-v152" // raise it with every change of the generated code
 #ifdef NM_AIR_BUILD_ID
     return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
 #else
