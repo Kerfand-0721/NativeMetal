@@ -39,9 +39,9 @@ bool preamble_consts_disabled() {
 // Mesa works around QCTDD11168486 (a draw loses its constants when ldc.k in an early preamble reaches c256, Mesa c6032750c902)
 // and keeps alias.tex out of predicated blocks (84f090168c2e): FD_QUIRK of newer versions, a recorded patch for older ones.
 #if defined(FD_HAS_EP_LDC_K_SYNC_QUIRK) || defined(FD_QUIRK)
-constexpr bool kA740ErrataFixed = true;
+[[maybe_unused]] constexpr bool kA740ErrataFixed = true;
 #else
-constexpr bool kA740ErrataFixed = false;
+[[maybe_unused]] constexpr bool kA740ErrataFixed = false;
 #endif
 
 bool early_preamble_disabled() {
@@ -56,7 +56,7 @@ bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
         if (e && e[0] != '\0') return e[0] != '0';
-        return kA740ErrataFixed;
+        return true;
     }();
     return sEnabled;
 }
@@ -69,13 +69,14 @@ bool predication_enabled(uint32_t chip_id) {
         return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
     }();
     if (sOverride >= 0) return sOverride != 0;
-    return chip_id == NM_AIR_CHIP_ADRENO_740 && kA740ErrataFixed;
+    return chip_id == NM_AIR_CHIP_ADRENO_740;
 }
 
 bool a740_preamble_consts_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] != '\0') return e[0] != '0';
+        return true;
     }();
     return sEnabled;
 }
@@ -471,7 +472,7 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 }
 
 const char *nm_air_compiler_source_tag(void) {
-#define NM_AIR_VERSION "air-to-nir-v148" // raise it with every change of the generated code
+#define NM_AIR_VERSION "air-to-nir-v151" // raise it with every change of the generated code
 #ifdef NM_AIR_BUILD_ID
     return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
 #else
@@ -2728,6 +2729,33 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+
+#ifdef NM_AIR_HAS_MESA
+    // IR3-50-R1: Auto-retry loop-heavy compute shaders with ir3_nosalu when SALU promotion
+    // splits fused mad.f32/mad.f16 into unfused cat2 mul.f+add.f + mov swaps on r48..r55.
+    // Adopt the nosalu variant strictly when it has zero spilling and >=15% smaller IR3 binary.
+    if (res.status == NM_AIR_OK &&
+        entry->stage == nm::air::AirStage::Compute &&
+        !use_cs_nosalu &&
+        compiler->ir3_nosalu != nullptr &&
+        res.reflection.pvtmem_size_bytes == 0u &&
+        res.ir3_bytes.size() >= 1024u) {
+        static const bool sNoAutoNosalu = []() {
+            const char *e = std::getenv("NM_AIR_DISABLE_AUTO_NOSALU");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (!sNoAutoNosalu) {
+            nm::air::LoweringResult res_ns = nm::air::compile_air_entry_to_ir3(
+                compiler->ir3_nosalu, compiler->chip_id, mod, *entry, lopts, compiler->ir3_nosalu_safe);
+            if (res_ns.status == NM_AIR_OK &&
+                res_ns.reflection.pvtmem_size_bytes == 0u &&
+                res_ns.ir3_bytes.size() > 0u &&
+                res_ns.ir3_bytes.size() * 100u < res.ir3_bytes.size() * 85u) {
+                res = std::move(res_ns);
+            }
+        }
+    }
+#endif
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
