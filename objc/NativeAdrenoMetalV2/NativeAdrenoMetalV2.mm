@@ -48838,7 +48838,8 @@ static inline BOOL nm_v2_is_webkit_gpu_proc(void) {
         const char *dis = getenv("NM_V2_DISABLE_WEBKIT_APPLE4");
         if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
         const char *pn = getprogname();
-        return (pn && strcmp(pn, "com.apple.WebKit.GPU") == 0) ? YES : NO;
+        return (pn && (strstr(pn, "WebKit.GPU") != nullptr ||
+                       strstr(pn, "WebKit.WebContent") != nullptr)) ? YES : NO;
     }();
     return sIsWebKitGpu;
 }
@@ -58574,6 +58575,12 @@ static Class nm_v2_metal_device_class(void) {
                         (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
         objc_registerClassPair(cls);
         deviceCls = cls;
+#if !TARGET_OS_OSX
+        // UniXNU exposes kern.hv_vmm_present=1, which causes WebKit's WebGPU::Metal::isSupportedEnvironment()
+        // to reject adapter creation unless WebKitAllowWebGPUOnVMs is enabled. Register an in-memory
+        // default (zero disk I/O, never overrides explicit user settings) so WebGPU adapters & devices succeed.
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"WebKitAllowWebGPUOnVMs": @YES}];
+#endif
     });
     return deviceCls;
 }
