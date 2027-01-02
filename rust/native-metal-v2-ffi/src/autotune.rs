@@ -181,7 +181,13 @@ impl RpAutotune {
                 break;
             }
             let p = u64::from(h.probability);
-            let sysmem = h.random() % u64::from(PROBABILITY_MAX) < p;
+            let sysmem = if h.locked || p == 0 {
+                p == u64::from(PROBABILITY_MAX)
+            } else if p >= u64::from(PROBABILITY_MAX) {
+                true
+            } else {
+                h.random() % u64::from(PROBABILITY_MAX) < p
+            };
             out[n] = RpTuneChoice { sig: *sig, mode: if sysmem { SYSMEM } else { GMEM }, reserved: 0 };
             n += 1;
         }

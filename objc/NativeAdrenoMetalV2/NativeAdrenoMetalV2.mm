@@ -25540,8 +25540,6 @@ struct NMV2ReflectionObjectBuilder {
                 _name = resolvedName;
             }
             _metallibData = mtlb;
-            _cachedVertexAttributes = nil;
-            _cachedStageInputAttributes = nil;
             _pluginReturnData = retData;
             memcpy(_bitCodeHash, digest, sizeof(_bitCodeHash));
             _glirCompiled = YES;
@@ -26830,8 +26828,6 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_specializedName = [src->_specializedName copy];
         fn->_metallibData = src->_metallibData;
         fn->_appleFunction = src->_appleFunction;
-        fn->_cachedVertexAttributes = src->_cachedVertexAttributes;
-        fn->_cachedStageInputAttributes = src->_cachedStageInputAttributes;
         fn->_glirData = src->_glirData;
         fn->_glirPluginData = src->_glirPluginData;
         fn->_pluginReturnData = src->_pluginReturnData;
@@ -27374,10 +27370,6 @@ static inline id nm_v2_call_new_function_with_name(id lib, NSString *name) NS_RE
             nvFn->_options = descriptor.options;
             NSString *alias = descriptor.specializedName;
             if (alias.length > 0) {
-                if (![alias isEqualToString:(nvFn->_specializedName ?: nvFn->_name)]) {
-                    nvFn->_cachedVertexAttributes = nil;
-                    nvFn->_cachedStageInputAttributes = nil;
-                }
                 nvFn->_specializedName = [alias copy];
             }
         }
