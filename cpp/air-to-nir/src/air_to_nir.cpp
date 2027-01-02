@@ -9371,8 +9371,37 @@ private:
             }
             return acc;
         };
+        // IR3-R5: Frontend fast-path for constant half/negative exponents on powr/fast::pow
+        // so downstream NIR algebraic, CSE, LICM, and fold_sqrt_with_rsq see native sqrt/rsq/rcp directly.
+        auto try_const_powr_fast = [&](nir_def *x, nir_def *y) -> nir_def * {
+            if (nir_def *ip = try_const_int_pow(x, y)) return ip;
+            const uint32_t bs = x->bit_size;
+            if ((bs != 16 && bs != 32) || y->bit_size != bs ||
+                nir_def_instr(y)->type != nir_instr_type_load_const) {
+                return nullptr;
+            }
+            nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(y));
+            const double yv = nir_const_value_as_float(lc->value[0], bs);
+            if (!std::isfinite(yv)) return nullptr;
+            for (unsigned c = 1; c < y->num_components; ++c) {
+                if (nir_const_value_as_float(lc->value[c], bs) != yv) return nullptr;
+            }
+            if (yv == 0.5) return nir_fsqrt(&b_, x);
+            if (yv == -0.5) return nir_frsq(&b_, x);
+            if (yv == 1.5) return nir_fmul(&b_, x, nir_fsqrt(&b_, x));
+            if (yv == -1.5) {
+                nir_def *r = nir_frsq(&b_, x);
+                return nir_fmul(&b_, nir_fmul(&b_, r, r), r);
+            }
+            if (yv == -1.0) return nir_frcp(&b_, x);
+            if (yv == -2.0) {
+                nir_def *r = nir_frcp(&b_, x);
+                return nir_fmul(&b_, r, r);
+            }
+            return nullptr;
+        };
         if ((starts_with(op, "air.powr.") || starts_with(op, "air.native_powr.")) && a0() && a1()) {
-            if (nir_def *fast_p = try_const_int_pow(a0(), a1())) {
+            if (nir_def *fast_p = try_const_powr_fast(a0(), a1())) {
                 out.ssa = fast_p;
                 return true;
             }
@@ -9390,6 +9419,10 @@ private:
                 return true;
             }
             if (is_fast_op) {
+                if (nir_def *fast_p = try_const_powr_fast(x, y)) {
+                    out.ssa = fast_p;
+                    return true;
+                }
                 // MSL fast::pow(x, y) is defined as powr(x, y) (undefined for x < 0),
                 // avoiding the 10-op IEEE negative-base/odd-integer/y==0 guard chain.
                 out.ssa = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, x)));
