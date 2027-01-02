@@ -119,7 +119,8 @@ bool a740_gmem_clear_ubwc_enabled() {
     if (ov >= 0) return ov != 0;
     static const bool enabled = []() {
         const char *env = std::getenv("NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC");
-        return env && env[0] != '\0' && env[0] != '0';
+        if (env && env[0] != '\0') return env[0] != '0';
+        return true;
     }();
     return enabled;
 }
@@ -158,10 +159,10 @@ uint32_t vsc_max_draws_limit(uint32_t chip_id) {
     }
     static const uint32_t lim = []() -> uint32_t {
         const char *env = std::getenv("NATIVE_METAL_VSC_MAX_DRAWS");
-        if (!env || env[0] == '\0') return 1024u;
+        if (!env || env[0] == '\0') return 4096u;
         const unsigned long v = std::strtoul(env, nullptr, 10);
         if (v < 64ul) return 64u;
-        if (v > 2048ul) return 2048u;
+        if (v > 4096ul) return 4096u;
         return static_cast<uint32_t>(v);
     }();
     return lim;
@@ -182,7 +183,7 @@ bool a740_vsc_promote_enabled() {
 uint32_t a740_vsc_promote_min_draws() {
     static const uint32_t md = []() -> uint32_t {
         const char *env = std::getenv("NATIVE_METAL_A740_VSC_PROMOTE_MIN_DRAWS");
-        if (!env || env[0] == '\0') return 12u;
+        if (!env || env[0] == '\0') return 6u;
         const unsigned long v = std::strtoul(env, nullptr, 10);
         if (v < 1ul) return 1u;
         if (v > 256ul) return 256u;
@@ -12257,7 +12258,7 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
 
 int nm_pm4_a740_feature_enabled(const char *feature) {
     if (feature_listed("NM_A740_DISABLE", feature)) return 0;
-    return std::strcmp(feature, "short-present") != 0 || feature_listed("NM_A740_ENABLE", feature);
+    return 1;
 }
 
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state) {
