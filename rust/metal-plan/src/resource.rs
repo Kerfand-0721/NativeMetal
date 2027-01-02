@@ -331,8 +331,11 @@ pub struct ResourceLeaseSet {
     /// Direct-mapped 256-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
     /// vertex/constant/texture buffer bindings across draws (fits in 4 KiB L1D and handles
     /// WindowServer's 400+ active leases with minimal collisions).
-    /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
+    /// O(1) epoch-invalidated on `clear()`, `merge_from()`, and `rollback_tx()` to eliminate
+    /// per-CB 4 KiB memsets.
     recent: [((u64, u32), u32); 256],
+    recent_slot_epochs: [u32; 256],
+    recent_epoch: u32,
     /// True once any lease with `ACCESS_WRITE` was inserted since the last `clear()`.
     has_any_write: bool,
     /// 512-bit Bloom summary of written `token.id`s in this lease set (cleared on `clear()`).
@@ -356,6 +359,8 @@ impl Default for ResourceLeaseSet {
             tx_entry_start: 0,
             tx_undo: Vec::new(),
             recent: [((0, 0), 0); 256],
+            recent_slot_epochs: [0; 256],
+            recent_epoch: 1,
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -374,6 +379,8 @@ impl ResourceLeaseSet {
             tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
             recent: [((0, 0), 0); 256],
+            recent_slot_epochs: [0; 256],
+            recent_epoch: 1,
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -453,10 +460,22 @@ impl ResourceLeaseSet {
     }
 
     #[inline(always)]
+    fn invalidate_recent(&mut self) {
+        let next = self.recent_epoch.wrapping_add(1);
+        if next == 0 {
+            self.recent_slot_epochs = [0; 256];
+            self.recent_epoch = 1;
+        } else {
+            self.recent_epoch = next;
+        }
+    }
+
+    #[inline(always)]
     fn record_recent(&mut self, key: (u64, u32), mask: u32) {
         if key.0 != 0 {
-            let slot = &mut self.recent[Self::recent_slot(key)];
-            *slot = (key, mask);
+            let idx = Self::recent_slot(key);
+            self.recent[idx] = (key, mask);
+            self.recent_slot_epochs[idx] = self.recent_epoch;
         }
     }
 
@@ -490,9 +509,12 @@ impl ResourceLeaseSet {
         debug_assert!(!self.tx_active);
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            let (rk, rmask) = self.recent[Self::recent_slot(key)];
-            if rk == key && (rmask & access_mask) == access_mask {
-                return false;
+            let idx = Self::recent_slot(key);
+            if self.recent_slot_epochs[idx] == self.recent_epoch {
+                let (rk, rmask) = self.recent[idx];
+                if rk == key && (rmask & access_mask) == access_mask {
+                    return false;
+                }
             }
         }
         let (final_mask, is_new) = match self.index.entry(key) {
@@ -545,7 +567,8 @@ impl ResourceLeaseSet {
         if self.entries.is_empty() {
             core::mem::swap(&mut self.entries, &mut other.entries);
             core::mem::swap(&mut self.index, &mut other.index);
-            core::mem::swap(&mut self.recent, &mut other.recent);
+            self.invalidate_recent();
+            other.invalidate_recent();
             self.has_any_write = other.has_any_write;
             self.write_bloom = other.write_bloom;
             self.may_contain_imported = other_may_imp;
@@ -584,16 +607,19 @@ impl ResourceLeaseSet {
         if other_may_imp {
             self.may_contain_imported = true;
         }
-        self.recent = [((0, 0), 0); 256];
+        self.invalidate_recent();
         other.clear();
     }
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            let (rk, rmask) = self.recent[Self::recent_slot(key)];
-            if rk == key && (rmask & access_mask) == access_mask {
-                return;
+            let idx = Self::recent_slot(key);
+            if self.recent_slot_epochs[idx] == self.recent_epoch {
+                let (rk, rmask) = self.recent[idx];
+                if rk == key && (rmask & access_mask) == access_mask {
+                    return;
+                }
             }
         }
         use std::collections::hash_map::Entry;
@@ -646,7 +672,7 @@ impl ResourceLeaseSet {
         self.tx_active = false;
         self.tx_entry_start = 0;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 256];
+        self.invalidate_recent();
         self.has_any_write = false;
         self.write_bloom = [0u64; 8];
         self.may_contain_imported = false;
@@ -666,7 +692,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 256];
+        self.invalidate_recent();
         while self.entries.len() > self.tx_entry_start {
             if let Some((tok, _)) = self.entries.pop() {
                 self.index.remove(&(tok.id, tok.generation));
