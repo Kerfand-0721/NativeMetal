@@ -4726,6 +4726,25 @@ private:
             if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
                 cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
                 AirVal zv = make_zero_val(c.type_id);
+                // Metal 3.2+ compilers (metalfe-32023) encode constexpr samplers as constant inttoptr
+                // in addrspace(2): bit 63 is the marker, low bits are the @__air_sampler_state word,
+                // and default fields (compare_func=none, lod_max=FLT_MAX) are left zero.
+                // Treating this as a null pointer sends every sample to unbound slot 0 (solid green video in Douyin).
+                if (cur_mod_->types[c.type_id].addr_space == 2u) {
+                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, c.elems[0]);
+                    const uint64_t raw = ic && ic->kind == ValueKind::ConstInt ? ic->int_val : 0ull;
+                    if (raw >> 63) {
+                        uint64_t w = raw & ~(1ull << 63);
+                        if (((w >> 16) & 0xFull) == 0ull) w |= 8ull << 16;
+                        if (((w >> 40) & 0xFFFFull) == 0ull) w |= 0x7bffull << 40;
+                        PointerRef pr = inline_sampler_ptr(w, 0ull, "__air_sampler_state", zv.ptr.pointee_tid);
+                        if (pr.kind == PtrKind::InlineSampler) {
+                            zv.ptr = pr;
+                            zv.is_ptr = true;
+                            return zv;
+                        }
+                    }
+                }
                 zv.ptr.is_null_or_dead_const = true;
                 return zv;
             }
@@ -4752,6 +4771,70 @@ private:
             }
         }
         return make_zero_val(c.type_id);
+    }
+
+    // One bindless slot [176..191] (or compact slot) per distinct constexpr sampler state of the stage.
+    PointerRef inline_sampler_ptr(uint64_t raw0, uint64_t raw1, const std::string &name, uint32_t pointee) {
+        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+        uint32_t slot = 0;
+        uint32_t stage_idx = 0;
+        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+            slot = rkit->second;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(meta_.inline_samplers.size()); ++i) {
+                if (meta_.inline_samplers[i].desc_slot == slot) {
+                    stage_idx = i;
+                    break;
+                }
+            }
+        } else {
+            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+            if (stage_idx >= 16u) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+                return PointerRef{};
+            }
+            slot = 176u + stage_idx;
+            if (compact_slots_enabled_) {
+                const uint32_t cs = alloc_compact_cat5_slot(2);
+                if (cs != UINT32_MAX) slot = cs;
+            }
+            mark_compact_slot_used(slot);
+            inline_sampler_slot_by_raw_[raw_key] = slot;
+
+            NmAirInlineSamplerInfo si{};
+            si.desc_slot = slot;
+            si.desc_set = stage_desc_set();
+            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+            si.raw_state[0] = raw0;
+            si.raw_state[1] = raw1;
+            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name.c_str());
+            meta_.inline_samplers.push_back(si);
+
+            AirArgMeta fake_arg{};
+            fake_arg.location_index = stage_idx;
+            fake_arg.address_space = 2;
+            fake_arg.arg_name = name;
+            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+        }
+
+        PointerRef pr;
+        pr.kind = PtrKind::InlineSampler;
+        pr.metal_index = stage_idx;
+        pr.desc_slot = slot;
+        pr.pointee_tid = pointee;
+        pr.byte_offset = nir_imm_int(&b_, 0);
+        return pr;
     }
 
     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
@@ -4788,60 +4871,8 @@ private:
                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
                 }
             }
-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
-            uint32_t slot = 0;
-            uint32_t stage_idx = 0;
-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
-                slot = rkit->second;
-            } else {
-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
-                if (stage_idx >= 16u) {
-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
-                    return PointerRef{};
-                }
-                slot = 176u + stage_idx;
-                if (compact_slots_enabled_) {
-                    const uint32_t cs = alloc_compact_cat5_slot(2);
-                    if (cs != UINT32_MAX) slot = cs;
-                }
-                mark_compact_slot_used(slot);
-                inline_sampler_slot_by_raw_[raw_key] = slot;
-
-                NmAirInlineSamplerInfo si{};
-                si.desc_slot = slot;
-                si.desc_set = stage_desc_set();
-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
-                si.raw_state[0] = raw0;
-                si.raw_state[1] = raw1;
-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
-                meta_.inline_samplers.push_back(si);
-
-                AirArgMeta fake_arg{};
-                fake_arg.location_index = stage_idx;
-                fake_arg.address_space = 2;
-                fake_arg.arg_name = gv.name;
-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
-            }
-
-            PointerRef pr;
-            pr.kind = PtrKind::InlineSampler;
-            pr.metal_index = stage_idx;
-            pr.desc_slot = slot;
-            pr.pointee_tid = gv.value_type_id;
-            pr.byte_offset = nir_imm_int(&b_, 0);
-
+            PointerRef pr = inline_sampler_ptr(raw0, raw1, gv.name, gv.value_type_id);
+            if (pr.kind != PtrKind::InlineSampler) return PointerRef{};
             const_global_ptrs_[gkey] = pr;
             return pr;
         }
@@ -6613,6 +6644,20 @@ private:
         }
         if (opcode == 10 && src.ssa &&
             dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Pointer) { // IntToPtr
+            if (cur_mod_->types[dst_tid].addr_space == 2u && nir_src_is_const(nir_src_for_ssa(src.ssa))) {
+                const uint64_t raw = nir_src_as_uint(nir_src_for_ssa(src.ssa));
+                if (raw >> 63) {
+                    uint64_t w = raw & ~(1ull << 63);
+                    if (((w >> 16) & 0xFull) == 0ull) w |= 8ull << 16;
+                    if (((w >> 40) & 0xFFFFull) == 0ull) w |= 0x7bffull << 40;
+                    PointerRef pr = inline_sampler_ptr(w, 0ull, "__air_sampler_state", cur_mod_->types[dst_tid].elem_type);
+                    if (pr.kind == PtrKind::InlineSampler) {
+                        out.is_ptr = true;
+                        out.ptr = pr;
+                        return true;
+                    }
+                }
+            }
             out.is_ptr = true;
             out.ptr = PointerRef{};
             out.ptr.kind = PtrKind::GlobalAddr;
@@ -13043,6 +13088,14 @@ private:
             }
         }
 
+        auto is_inline_sampler_const = [&](const AirFunction *f, const AirConstant *c) -> bool {
+            if (!c || c->kind != ValueKind::ConstExprCast || c->opcode != 10u || c->elems.empty()) return false;
+            if (c->type_id >= cur_mod_->types.size()) return false;
+            const auto &ty = cur_mod_->types[c->type_id];
+            if (ty.kind != TypeKind::Pointer || ty.addr_space != 2u) return false;
+            const AirConstant *ic = cur_mod_->lookup_constant(f, c->elems[0]);
+            return ic && ic->kind == ValueKind::ConstInt && ((ic->int_val >> 63) != 0ull);
+        };
         auto is_vid_maybe_null = [&](uint32_t vid) -> bool {
             if (an.ptr_maybe_null.count(vid)) return true;
             if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
@@ -13050,7 +13103,8 @@ private:
                     c->kind == ValueKind::ConstPoison ||
                     (c->kind == ValueKind::ConstExprCast && c->opcode == 10u &&
                      c->type_id < cur_mod_->types.size() &&
-                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer)) {
+                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer &&
+                     !is_inline_sampler_const(&fn, c))) {
                     return true;
                 }
             }
@@ -13983,7 +14037,8 @@ private:
                                             rc->kind == ValueKind::ConstPoison ||
                                             (rc->kind == ValueKind::ConstExprCast && rc->opcode == 10u &&
                                              rc->type_id < cur_mod_->types.size() &&
-                                             cur_mod_->types[rc->type_id].kind == TypeKind::Pointer)) {
+                                             cur_mod_->types[rc->type_id].kind == TypeKind::Pointer &&
+                                             !is_inline_sampler_const(icallee, rc))) {
                                             rsum.maybe_null = true;
                                         }
                                     }
@@ -14216,11 +14271,20 @@ private:
         auto is_vid_maybe_null = [&](uint32_t vid) -> bool {
             if (ptr_maybe_null.count(vid)) return true;
             if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
+                bool is_inline_smp = false;
+                if (c->kind == ValueKind::ConstExprCast && c->opcode == 10u && !c->elems.empty() &&
+                    c->type_id < cur_mod_->types.size() &&
+                    cur_mod_->types[c->type_id].kind == TypeKind::Pointer &&
+                    cur_mod_->types[c->type_id].addr_space == 2u) {
+                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, c->elems[0]);
+                    is_inline_smp = ic && ic->kind == ValueKind::ConstInt && ((ic->int_val >> 63) != 0ull);
+                }
                 if (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef ||
                     c->kind == ValueKind::ConstPoison ||
                     (c->kind == ValueKind::ConstExprCast && c->opcode == 10u &&
                      c->type_id < cur_mod_->types.size() &&
-                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer)) {
+                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer &&
+                     !is_inline_smp)) {
                     return true;
                 }
             }
